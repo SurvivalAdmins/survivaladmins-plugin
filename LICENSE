@@ -1,0 +1,20 @@
+SurvivalAdmins plugin
+Copyright (c) 2026 Daniel Hein / Aurexion. All rights reserved.
+
+This source code is published so that server owners can read and audit it.
+
+You may:
+  - read, review and audit the source code,
+  - run it on your own Rust servers together with the SurvivalAdmins
+    service (https://survivaladmins.aurexion.de).
+
+You may not, without prior written permission:
+  - redistribute, sell or sublicense it, in original or modified form,
+  - change it to send data to a backend other than SurvivalAdmins,
+  - remove the copyright header or the [Info] attribution.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY ARISING FROM THE USE OF THE SOFTWARE.
+
+Contact: support@aurexion.de
