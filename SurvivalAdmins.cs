@@ -1,29 +1,8 @@
-// SurvivalAdmins.cs
-// Rust/Oxide plugin, server side of https://survivaladmins.aurexion.de
-//
+// SurvivalAdmins - server side of https://survivaladmins.aurexion.de
 // (c) 2026 Daniel Hein / Aurexion. Proprietary, all rights reserved.
-// This file may only be used together with the SurvivalAdmins service.
-// No redistribution, no resale, no repointing at another backend without
-// written permission. Keep this header and the [Info] attribution intact.
-// No warranty. support@aurexion.de
-//
-// How it works:
-//   - hooks turn gameplay into events. they collect in a buffer that is posted
-//     to /ingest every 2s (sooner once 200 pile up). raid hits are bucketed
-//     first, player positions go out on their own timer
-//   - the dashboard never calls in. we poll /pending-commands every 2s, and the
-//     answer also carries the welcome, discord gate and starter kit config, the
-//     anticheat switch and the newest plugin version
-//   - every request is HMAC-SHA256 signed over timestamp + server_code + body
-//   - oxide/data/SurvivalAdmins*.json keep mutes, welcome acks, discord links,
-//     kit grants, the wipe fingerprint and the last map upload across reloads
-//   - hooks only one category needs are dropped in Init and come back for the
-//     enabled categories. OnItemAddedToContainer, OnEntityKill and the
-//     anticheat hooks only run while something actually needs them
-//   - items on the origin list (explosives, rockets, blueprints ...) keep their
-//     item ids in the loot log as stacks too, and every split, merge and craft
-//     sends an item_link, so the dashboard can follow a stack back to where it
-//     came from. the list comes with the command poll (PRO)
+// Only for use with the SurvivalAdmins service. No redistribution, no resale,
+// no repointing at another backend without written permission.
+// Keep this header and the [Info] attribution intact. No warranty. support@aurexion.de
 //
 // Console: sa.raidstatus, sa.raidtest, sa.rendermap    Chat: /salink <code>
 
@@ -44,18 +23,16 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.11.6")]
+    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.15")]
     [Description("Forwards Rust gameplay events to the SurvivalAdmins dashboard. Proprietary, see header.")]
     public class SurvivalAdmins : RustPlugin
     {
         #region Config
+        PluginConfig config;
+        bool configured;
 
-        private PluginConfig _config;
-        private bool _configured;
-
-        // oxide/config/SurvivalAdmins.json. server_code and shared_secret come
-        // from the dashboard
-        private class PluginConfig
+        // server_code + shared_secret come from the dashboard
+        class PluginConfig
         {
             [JsonProperty("api_base_url")]
             public string ApiBaseUrl { get; set; } = "https://api.survivaladmins.aurexion.de";
@@ -63,12 +40,11 @@ namespace Oxide.Plugins
             [JsonProperty("map_render_enabled")]
             public bool MapRenderEnabled { get; set; } = true;
 
-            // square png in px, clamped to 256..8192. 3072 is plenty for a 5000 m
-            // map, more mostly costs upload time
+            // png size in px, 256..8192
             [JsonProperty("map_render_resolution")]
             public int MapRenderResolution { get; set; } = 3072;
 
-            // main thread time the render may use per frame. lower is smoother but slower
+            // ms per frame for the render
             [JsonProperty("map_render_ms_per_frame")]
             public float MapRenderMsPerFrame { get; set; } = 4f;
 
@@ -97,7 +73,7 @@ namespace Oxide.Plugins
             public CategoryFlags Categories { get; set; } = new CategoryFlags();
         }
 
-        private class CategoryFlags
+        class CategoryFlags
         {
             [JsonProperty("connection")] public bool Connection { get; set; } = true;
             [JsonProperty("chat")]       public bool Chat       { get; set; } = true;
@@ -113,19 +89,17 @@ namespace Oxide.Plugins
 
         protected override void LoadDefaultConfig()
         {
-            _config = new PluginConfig();
+            config = new PluginConfig();
             SaveConfig();
         }
 
-        // also drops keys older versions wrote (the per endpoint urls,
-        // raid_immediate_emit): they are not read and SaveConfig leaves them out
         protected override void LoadConfig()
         {
             base.LoadConfig();
             try
             {
-                _config = Config.ReadObject<PluginConfig>();
-                if (_config == null) LoadDefaultConfig();
+                config = Config.ReadObject<PluginConfig>();
+                if (config == null) LoadDefaultConfig();
             }
             catch
             {
@@ -135,16 +109,14 @@ namespace Oxide.Plugins
             SaveConfig();
         }
 
-        protected override void SaveConfig() => Config.WriteObject(_config, true);
+        protected override void SaveConfig() => Config.WriteObject(config, true);
 
-        private string Url(string path) => (_config.ApiBaseUrl ?? "").TrimEnd('/') + path;
-
+        string Url(string path) => (config.ApiBaseUrl ?? "").TrimEnd('/') + path;
         #endregion
 
         #region Data shapes
-
-        // one event as it goes to /ingest
-        private class QueuedEvent
+        // one /ingest event
+        class QueuedEvent
         {
             [JsonProperty("time")] public string At;
             [JsonProperty("event_type")] public string Type;
@@ -154,14 +126,14 @@ namespace Oxide.Plugins
             [JsonProperty("data")] public Dictionary<string, object> Data;
         }
 
-        private class JsonPos
+        class JsonPos
         {
             [JsonProperty("x")] public double X;
             [JsonProperty("y")] public double Y;
             [JsonProperty("z")] public double Z;
         }
 
-        private class PlayerPosition
+        class PlayerPosition
         {
             [JsonProperty("steam_id")] public string SteamId;
             [JsonProperty("username")] public string Username;
@@ -174,9 +146,8 @@ namespace Oxide.Plugins
             [JsonProperty("team_id")] public long TeamId;
         }
 
-        // two ids as one dictionary key (attacker + entity, cupboard + player ...),
-        // so the hot paths don't build "a|b" strings
-        private struct PairKey : IEquatable<PairKey>
+        // two ids as dict key
+        struct PairKey : IEquatable<PairKey>
         {
             public readonly ulong A;
             public readonly ulong B;
@@ -192,7 +163,7 @@ namespace Oxide.Plugins
             public override int GetHashCode() => unchecked(A.GetHashCode() * 397) ^ B.GetHashCode();
         }
 
-        private class PendingCommandsResponse
+        class PendingCommandsResponse
         {
             [JsonProperty("commands")] public List<PendingCommand> Commands;
             [JsonProperty("welcome")] public WelcomeConfig Welcome;
@@ -203,7 +174,7 @@ namespace Oxide.Plugins
             [JsonProperty("origin_items")] public List<string> OriginItems;
         }
 
-        private class PendingCommand
+        class PendingCommand
         {
             [JsonProperty("id")] public string Id;
             [JsonProperty("command")] public string Command;
@@ -213,7 +184,7 @@ namespace Oxide.Plugins
             [JsonProperty("duration_seconds")] public long Duration;
         }
 
-        private class WelcomeConfig
+        class WelcomeConfig
         {
             [JsonProperty("enabled")] public bool Enabled;
             [JsonProperty("title")] public string Title;
@@ -221,127 +192,121 @@ namespace Oxide.Plugins
             [JsonProperty("button_label")] public string ButtonLabel;
         }
 
-        private class DiscordGateConfig
+        class DiscordGateConfig
         {
             [JsonProperty("enabled")] public bool Enabled;
             [JsonProperty("invite_url")] public string InviteUrl;
         }
 
-        private class StarterKitItem
+        class StarterKitItem
         {
             [JsonProperty("shortname")] public string Shortname;
             [JsonProperty("amount")] public int Amount;
             [JsonProperty("skin")] public ulong Skin;
         }
 
-        private class StarterKitConfig
+        class StarterKitConfig
         {
             [JsonProperty("enabled")] public bool Enabled;
             [JsonProperty("items")] public List<StarterKitItem> Items = new List<StarterKitItem>();
         }
 
         // data files
-        private class WelcomeFile
+        class WelcomeFile
         {
             [JsonProperty("seen")] public List<string> Seen = new List<string>();
         }
 
-        private class LinkedFile
+        class LinkedFile
         {
             [JsonProperty("linked")] public List<string> Linked = new List<string>();
         }
 
-        private class MuteEntry
+        class MuteEntry
         {
             [JsonProperty("expires_at_utc")] public DateTime? ExpiresAtUtc;
             [JsonProperty("reason")] public string Reason;
         }
 
-        private class MutesFile
+        class MutesFile
         {
             [JsonProperty("mutes")] public Dictionary<string, MuteEntry> Mutes = new Dictionary<string, MuteEntry>();
         }
 
-        private class WipeFingerprint
+        class WipeFingerprint
         {
             [JsonProperty("seed")] public uint Seed;
             [JsonProperty("size")] public uint Size;
             [JsonProperty("save_created_utc")] public DateTime SaveCreatedUtc;
         }
 
-        private class KitGrantedFile
+        class KitGrantedFile
         {
             [JsonProperty("wipe_id")] public string WipeId = "";
             [JsonProperty("granted")] public List<string> Granted = new List<string>();
         }
 
-        private class MapUploadMark
+        class MapUploadMark
         {
             [JsonProperty("map")] public string Map;
         }
-
         #endregion
 
         #region Lifecycle
-
-        // hooks that only matter for one category. oxide subscribes every hook
-        // method on load, these are dropped in Init and come back in
-        // OnServerInitialized for the categories that are on. connect, chat,
-        // bans, deaths and damage (god mode under the welcome card) stay on
-        private static readonly string[] LootHooks =
+        // category hooks - off in Init, back on in OnServerInitialized
+        static readonly string[] LootHooks =
         {
             nameof(OnLootEntity), nameof(OnPlayerLootEnd), nameof(OnItemRemovedFromContainer),
             nameof(OnItemDropped), nameof(OnItemPickup)
         };
-        private static readonly string[] EntityHooks =
+        static readonly string[] EntityHooks =
         {
             nameof(OnEntityBuilt), nameof(OnStructureUpgraded), nameof(OnStructureDemolish),
             nameof(OnCupboardDeauthorize), nameof(OnCupboardClearList),
             nameof(OnCodeEntered), nameof(OnCodeChanged), nameof(OnDoorOpened)
         };
-        // the loot log needs the trust marks too, so entity or loot
-        private static readonly string[] TrustHooks =
+        // entity or loot
+        static readonly string[] TrustHooks =
         {
             nameof(OnCupboardAuthorize), nameof(OnCupboardAssign),
             nameof(OnTeamAcceptInvite), nameof(OnTeamLeave), nameof(OnTeamKick)
         };
-        private static readonly string[] RaidHooks =
+        static readonly string[] RaidHooks =
         {
             nameof(OnExplosiveThrown), nameof(OnExplosiveDropped), nameof(OnRocketLaunched)
         };
-        private static readonly string[] FarmingHooks =
+        static readonly string[] FarmingHooks =
         {
             nameof(OnDispenserGather), nameof(OnDispenserBonus), nameof(OnCollectiblePickup), nameof(OnGrowableGathered)
         };
-        private static readonly string[] AdminHooks = { nameof(OnServerCommand) };
-        private static readonly string[] AnticheatHooks =
+        static readonly string[] AdminHooks = { nameof(OnServerCommand) };
+        static readonly string[] AnticheatHooks =
         {
             nameof(OnPlayerViolation), nameof(OnWeaponFired), nameof(OnPlayerAttack)
         };
-        // only while the origin list has something on it, see SetOriginItems
-        private static readonly string[] OriginHooks =
+        // only while origin list is set
+        static readonly string[] OriginHooks =
         {
             nameof(OnItemSplit), nameof(OnItemStacked), nameof(OnItemCraftFinished)
         };
 
-        private bool _itemAddHookOn;
-        private bool _killHookOn;
-        private bool _unloading;
+        bool addHookOn;
+        bool killHookOn;
+        bool unloading;
 
-        private static bool IsSet(string value) => !string.IsNullOrEmpty(value) && value != "REPLACE-ME";
+        static bool IsSet(string value) => !string.IsNullOrEmpty(value) && value != "REPLACE-ME";
 
-        private void Init()
+        void Init()
         {
-            _configured = IsSet(_config?.ServerCode) && IsSet(_config?.SharedSecret);
-            _processDiffs = ProcessPendingDiffs;
+            configured = IsSet(config?.ServerCode) && IsSet(config?.SharedSecret);
+            processDiffs = ProcessPendingDiffs;
             foreach (var hooks in new[] { LootHooks, EntityHooks, TrustHooks, RaidHooks, FarmingHooks, AdminHooks, AnticheatHooks, OriginHooks })
                 SetHooks(hooks, false);
-            // these two only while something is tracked, see SetItemAddHook / SetKillHook
             Unsubscribe(nameof(OnItemAddedToContainer));
             Unsubscribe(nameof(OnEntityKill));
         }
 
-        private void SetHooks(string[] hooks, bool on)
+        void SetHooks(string[] hooks, bool on)
         {
             foreach (var hook in hooks)
             {
@@ -350,38 +315,34 @@ namespace Oxide.Plugins
             }
         }
 
-        // OnItemAddedToContainer runs for every item that lands anywhere (ovens,
-        // crates refilling, npc loadouts ...). we only need it while a loot
-        // panel is open somewhere
-        private void SetItemAddHook(bool on)
+        // only while a loot panel is open
+        void SetItemAddHook(bool on)
         {
-            if (on == _itemAddHookOn) return;
-            _itemAddHookOn = on;
+            if (on == addHookOn) return;
+            addHookOn = on;
             if (on) Subscribe(nameof(OnItemAddedToContainer));
             else Unsubscribe(nameof(OnItemAddedToContainer));
         }
 
-        // OnEntityKill runs for every entity that despawns (dropped items,
-        // corpses, trees, ore ...). it only has work while a damage bucket is open
-        private void SetKillHook(bool on)
+        // only while damage buckets exist
+        void SetKillHook(bool on)
         {
-            if (on == _killHookOn) return;
-            _killHookOn = on;
+            if (on == killHookOn) return;
+            killHookOn = on;
             if (on) Subscribe(nameof(OnEntityKill));
             else Unsubscribe(nameof(OnEntityKill));
         }
 
-        private void OnServerInitialized()
+        void OnServerInitialized()
         {
-            if (!_configured)
+            if (!configured)
             {
-                // the category hooks stay off as well, nothing would send their events
                 PrintWarning("server_code and shared_secret are not set. Put the values from the web dashboard into " +
                              "oxide/config/SurvivalAdmins.json, then run: oxide.reload SurvivalAdmins");
                 return;
             }
 
-            var cats = _config.Categories;
+            var cats = config.Categories;
             SetHooks(LootHooks, cats.Loot);
             SetHooks(EntityHooks, cats.Entity);
             SetHooks(TrustHooks, cats.Entity || cats.Loot);
@@ -389,20 +350,19 @@ namespace Oxide.Plugins
             SetHooks(FarmingHooks, cats.Farming);
             SetHooks(AdminHooks, cats.Admin);
 
-            // everyone who has a body right now, saves list walks later
             foreach (var p in BasePlayer.activePlayerList)
                 if (p != null) RememberName(p.userID, p.displayName);
             foreach (var p in BasePlayer.sleepingPlayerList)
                 if (p != null) RememberName(p.userID, p.displayName);
 
-            Every(_config.FlushIntervalSeconds, () => FlushBuffer(false), nameof(FlushBuffer));
+            Every(config.FlushIntervalSeconds, () => FlushBuffer(false), nameof(FlushBuffer));
             Every(1f, Housekeeping);
 
             try
             {
                 ServicePointManager.DefaultConnectionLimit = 10;
                 ServicePointManager.MaxServicePointIdleTime = 60000;
-                var sp = ServicePointManager.FindServicePoint(new Uri(_config.ApiBaseUrl));
+                var sp = ServicePointManager.FindServicePoint(new Uri(config.ApiBaseUrl));
                 sp.ConnectionLimit = 10;
                 sp.MaxIdleTime = 60000;
             }
@@ -411,10 +371,10 @@ namespace Oxide.Plugins
                 PrintWarning($"Could not tune ServicePointManager, carrying on: {ex.Message}");
             }
 
-            if (cats.Players && _config.PositionIntervalSeconds > 0)
-                Every(_config.PositionIntervalSeconds, BroadcastPlayerPositions);
-            if (_config.CommandPollIntervalSeconds > 0)
-                Every(_config.CommandPollIntervalSeconds, PollPendingCommands);
+            if (cats.Players && config.PositionIntervalSeconds > 0)
+                Every(config.PositionIntervalSeconds, BroadcastPlayerPositions);
+            if (config.CommandPollIntervalSeconds > 0)
+                Every(config.CommandPollIntervalSeconds, PollPendingCommands);
             if (cats.Farming)
                 Every(30f, FlushFarmingBuffer);
 
@@ -427,8 +387,8 @@ namespace Oxide.Plugins
 
             foreach (var p in BasePlayer.activePlayerList)
             {
-                if (p != null && !_sessions.ContainsKey(p.UserIDString))
-                    _sessions[p.UserIDString] = DateTime.UtcNow;
+                if (p != null && !Sessions.ContainsKey(p.UserIDString))
+                    Sessions[p.UserIDString] = DateTime.UtcNow;
             }
 
             SyncAdminList(true);
@@ -444,10 +404,9 @@ namespace Oxide.Plugins
             Puts($"v{Version} initialized. Streaming events to {Url("/ingest")}");
         }
 
-        // oxide destroys our timers on unload by itself
-        private void Unload()
+        void Unload()
         {
-            _unloading = true;
+            unloading = true;
             SaveMutes();
             SaveWelcomeSeen();
             SaveDiscordLinked();
@@ -467,10 +426,8 @@ namespace Oxide.Plugins
             FlushBuffer(true);
         }
 
-        // oxide destroys a timer for good once its callback throws. everything
-        // recurring goes through here, so one bad tick can't stop raid flushing
-        // or the command poll until the next reload
-        private Timer Every(float seconds, Action action, string name = null)
+        // timer that survives an exception
+        Timer Every(float seconds, Action action, string name = null)
         {
             name = name ?? action.Method.Name;
             return timer.Every(seconds, () =>
@@ -479,59 +436,35 @@ namespace Oxide.Plugins
                 catch (Exception ex) { WarnOnce("timer " + name, $"{name} failed: {ex}"); }
             });
         }
-
         #endregion
 
         #region Helpers
+        bool updateAvailable;
+        string latestVersion;
 
-        // update notice: newest version on the website, from the command poll
-        private bool _updateAvailable;
-        private string _latestPluginVersion;
+        // name cache, misses kept 2 min
+        readonly Dictionary<ulong, string> Names = new Dictionary<ulong, string>();
+        readonly Dictionary<ulong, float> NameMisses = new Dictionary<ulong, float>();
 
-        // steam id to display name. FindByID / FindSleeping walk the whole player
-        // and sleeper list on every call and a lot of events need a name.
-        // misses are remembered for 2 min
-        private readonly Dictionary<ulong, string> _names = new Dictionary<ulong, string>();
-        private readonly Dictionary<ulong, float> _nameMisses = new Dictionary<ulong, float>();
+        static bool IsStaff(BasePlayer player) => player.IsAdmin || ServerUsers.Is(player.userID, ServerUsers.UserGroup.Moderator);
 
-        private static bool IsStaff(BasePlayer player)
+        static bool IsRealSteamId(ulong id) => id >= 76561197960265728UL && id < 76561202255233023UL;
+
+        static string Iso(DateTime utc) => utc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+
+        static JsonPos Pos(Vector3 p) => new JsonPos { X = Math.Round(p.x, 2), Y = Math.Round(p.y, 2), Z = Math.Round(p.z, 2) };
+
+        // item shortname, prefab as fallback
+        static string WeaponItem(HitInfo info) => info?.Weapon?.GetItem()?.info?.shortname ?? info?.WeaponPrefab?.ShortPrefabName;
+
+        // prefab first (raids)
+        static string WeaponPrefab(HitInfo info) => info?.WeaponPrefab?.ShortPrefabName ?? info?.Weapon?.GetItem()?.info?.shortname;
+
+        // version format 26.09.24
+        void CheckForPluginUpdate(string latest)
         {
-            return player.IsAdmin || ServerUsers.Is(player.userID, ServerUsers.UserGroup.Moderator);
-        }
-
-        private static bool IsRealSteamId(ulong id)
-        {
-            return id >= 76561197960265728UL && id < 76561202255233023UL;
-        }
-
-        private static string Iso(DateTime utc)
-        {
-            return utc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
-        }
-
-        private static JsonPos Pos(Vector3 p)
-        {
-            return new JsonPos { X = Math.Round(p.x, 2), Y = Math.Round(p.y, 2), Z = Math.Round(p.z, 2) };
-        }
-
-        // the weapon as an item (rifle.ak), the prefab if there's no item
-        private static string WeaponItem(HitInfo info)
-        {
-            return info?.Weapon?.GetItem()?.info?.shortname ?? info?.WeaponPrefab?.ShortPrefabName;
-        }
-
-        // the other way round, for raids: the prefab that actually hit
-        // (explosive.timed.deployed, rocket_basic) tells more than the launcher
-        private static string WeaponPrefab(HitInfo info)
-        {
-            return info?.WeaponPrefab?.ShortPrefabName ?? info?.Weapon?.GetItem()?.info?.shortname;
-        }
-
-        // the website version looks like "26.09.24". logs once per new version
-        private void CheckForPluginUpdate(string latest)
-        {
-            if (string.IsNullOrEmpty(latest) || latest == _latestPluginVersion) return;
-            _latestPluginVersion = latest;
+            if (string.IsNullOrEmpty(latest) || latest == latestVersion) return;
+            latestVersion = latest;
 
             var parts = latest.Split('.');
             int major, minor, patch;
@@ -542,28 +475,26 @@ namespace Oxide.Plugins
             int cmp = major.CompareTo(Version.Major);
             if (cmp == 0) cmp = minor.CompareTo(Version.Minor);
             if (cmp == 0) cmp = patch.CompareTo(Version.Patch);
-            _updateAvailable = cmp > 0;
-            if (!_updateAvailable) return;
+            updateAvailable = cmp > 0;
+            if (!updateAvailable) return;
 
             PrintWarning($"Update available: v{latest} (installed v{Version}). Download it from the SurvivalAdmins dashboard.");
             foreach (var p in BasePlayer.activePlayerList)
                 if (p != null && p.IsConnected && IsStaff(p)) SendUpdateNotice(p);
         }
 
-        private static void SendUpdateNotice(BasePlayer player)
-        {
+        static void SendUpdateNotice(BasePlayer player) =>
             player.ChatMessage("<color=#f97316>[SurvivalAdmins]</color> Your Plugin has an Update! Please install the latest Version for better experience.");
-        }
 
-        private string ResolveName(ulong steamId)
+        string ResolveName(ulong steamId)
         {
             if (steamId == 0) return null;
             string name;
-            if (_names.TryGetValue(steamId, out name)) return name;
+            if (Names.TryGetValue(steamId, out name)) return name;
 
             float now = UnityEngine.Time.realtimeSinceStartup;
             float missedAt;
-            if (_nameMisses.TryGetValue(steamId, out missedAt) && now - missedAt < 120f) return null;
+            if (NameMisses.TryGetValue(steamId, out missedAt) && now - missedAt < 120f) return null;
 
             var p = BasePlayer.FindByID(steamId) ?? BasePlayer.FindSleeping(steamId);
             if (p != null && !string.IsNullOrEmpty(p.displayName))
@@ -571,28 +502,26 @@ namespace Oxide.Plugins
                 RememberName(steamId, p.displayName);
                 return p.displayName;
             }
-            if (_nameMisses.Count > 5000) _nameMisses.Clear();
-            _nameMisses[steamId] = now;
+            if (NameMisses.Count > 5000) NameMisses.Clear();
+            NameMisses[steamId] = now;
             return null;
         }
 
-        private void RememberName(ulong steamId, string name)
+        void RememberName(ulong steamId, string name)
         {
             if (steamId == 0 || string.IsNullOrEmpty(name)) return;
-            if (_names.Count > 20000) _names.Clear();
-            _names[steamId] = name;
-            _nameMisses.Remove(steamId);
+            if (Names.Count > 20000) Names.Clear();
+            Names[steamId] = name;
+            NameMisses.Remove(steamId);
         }
-
         #endregion
 
         #region Positions
+        bool posBusy;
 
-        private bool _positionInFlight;
-
-        private void BroadcastPlayerPositions()
+        void BroadcastPlayerPositions()
         {
-            if (_positionInFlight) return;
+            if (posBusy) return;
 
             var players = BasePlayer.activePlayerList;
             var positions = new List<PlayerPosition>(players != null ? players.Count : 0);
@@ -626,105 +555,87 @@ namespace Oxide.Plugins
             }
 
             string body = JsonConvert.SerializeObject(new Dictionary<string, object> { { "players", positions } });
-            _positionInFlight = true;
+            posBusy = true;
             Post("/player-positions", body, 8f, (code, _) =>
             {
-                _positionInFlight = false;
+                posBusy = false;
                 if (code != 0 && (code < 200 || code >= 300))
                     PrintWarning($"Position broadcast failed: HTTP {code}");
             });
         }
-
         #endregion
 
         #region Connection + bans
+        // steam id, connected at
+        readonly Dictionary<string, DateTime> Sessions = new Dictionary<string, DateTime>();
 
-        // steam id string, connected at
-        private readonly Dictionary<string, DateTime> _sessions = new Dictionary<string, DateTime>();
+        // dashboard bans/unbans - don't report back
+        readonly HashSet<ulong> SkipBanReport = new HashSet<ulong>();
+        readonly HashSet<ulong> SkipUnbanReport = new HashSet<ulong>();
 
-        // ServerUsers.Set / Remove fire OnUserBanned / OnUserUnbanned right inside
-        // the dashboard ban and unban. those are already recorded on the backend,
-        // so ids in here skip the console report
-        private readonly HashSet<ulong> _suppressBanReport = new HashSet<ulong>();
-        private readonly HashSet<ulong> _suppressUnbanReport = new HashSet<ulong>();
-
-        private void OnPlayerConnected(BasePlayer player)
+        void OnPlayerConnected(BasePlayer player)
         {
             if (player == null) return;
-            _sessions[player.UserIDString] = DateTime.UtcNow;
+            Sessions[player.UserIDString] = DateTime.UtcNow;
             RememberName(player.userID, player.displayName);
 
-            if (_updateAvailable && IsStaff(player))
-            {
+            if (updateAvailable && IsStaff(player))
                 timer.Once(8f, () =>
                 {
                     if (player != null && player.IsConnected) SendUpdateNotice(player);
                 });
-            }
 
             if (IsChatMuted(player.userID))
-            {
-                // a little later, so it lands after the welcome screen
                 timer.Once(2.0f, () =>
                 {
                     if (player != null && player.IsConnected) SendMuteNotice(player, "connect");
                 });
-            }
 
-            // the discord gate (PRO) replaces the welcome screen while it's on.
-            // linked players pass straight through and see nothing
+            // discord gate replaces welcome
             if (GateOn)
-            {
                 TryShowDiscordGate(player);
-            }
-            else if (_welcomeConfig != null && _welcomeConfig.Enabled && !_welcomeSeen.Contains(player.userID))
+            else if (welcomeCfg != null && welcomeCfg.Enabled && !WelcomeSeen.Contains(player.userID))
             {
-                // first join = until they click the button. wait until the client
-                // is out of the loading screen
                 var pid = player.userID;
                 timer.Once(5.0f, () =>
                 {
                     var p = BasePlayer.FindByID(pid);
-                    if (p != null && p.IsConnected && _welcomeConfig != null && _welcomeConfig.Enabled
-                        && !_welcomeSeen.Contains(pid) && !_welcomeActive.Contains(pid))
-                        ShowWelcomeScreen(p, _welcomeConfig, null);
+                    if (p != null && p.IsConnected && welcomeCfg != null && welcomeCfg.Enabled
+                        && !WelcomeSeen.Contains(pid) && !WelcomeOpen.Contains(pid))
+                        ShowWelcomeScreen(p, welcomeCfg, null);
                 });
             }
 
-            // no starter kit here: the player still sits on the spawn screen and
-            // rust rebuilds the inventory on spawn. see OnPlayerRespawned
+            // starter kit -> OnPlayerRespawned
 
-            if (!_config.Categories.Connection) return;
+            if (!config.Categories.Connection) return;
             EnqueueEvent("player_connected", "connection", player.UserIDString, player.displayName, null,
                 new Dictionary<string, object> { { "ip", player.net?.connection?.ipaddress ?? "" } });
         }
 
-        // first real spawn, and every death respawn (those are no-ops through
-        // _kitGranted)
-        private void OnPlayerRespawned(BasePlayer player) => ScheduleStarterKit(player);
+        void OnPlayerRespawned(BasePlayer player) => ScheduleStarterKit(player);
 
-        // reconnect of a live body: it wakes up instead of respawning
-        private void OnPlayerSleepEnded(BasePlayer player) => ScheduleStarterKit(player);
+        // reconnect, body wakes up
+        void OnPlayerSleepEnded(BasePlayer player) => ScheduleStarterKit(player);
 
-        private void OnPlayerDisconnected(BasePlayer player, string reason)
+        void OnPlayerDisconnected(BasePlayer player, string reason)
         {
             if (player == null) return;
             EndLoot(player.userID);
             CleanupPlayerWarning(player.userID);
-            // not acknowledged / not linked: shows again on the next join
             CleanupWelcome(player.userID);
             CleanupDiscordGate(player.userID);
-            _kitScheduled.Remove(player.userID);
+            KitPending.Remove(player.userID);
 
             double sessionMinutes = 0;
             DateTime connectedAt;
-            if (_sessions.TryGetValue(player.UserIDString, out connectedAt))
+            if (Sessions.TryGetValue(player.UserIDString, out connectedAt))
             {
                 sessionMinutes = Math.Round((DateTime.UtcNow - connectedAt).TotalMinutes, 1);
-                _sessions.Remove(player.UserIDString);
+                Sessions.Remove(player.UserIDString);
             }
 
-            if (!_config.Categories.Connection) return;
+            if (!config.Categories.Connection) return;
             EnqueueEvent("player_disconnected", "connection", player.UserIDString, player.displayName, null,
                 new Dictionary<string, object>
                 {
@@ -733,27 +644,25 @@ namespace Oxide.Plugins
                 });
         }
 
-        private void OnUserKicked(IPlayer player, string reason)
+        void OnUserKicked(IPlayer player, string reason)
         {
-            if (!_config.Categories.Connection || player == null) return;
+            if (!config.Categories.Connection || player == null) return;
             EnqueueEvent("player_kicked", "connection", player.Id, player.Name, null,
                 new Dictionary<string, object> { { "reason", reason ?? "" } });
         }
 
-        private void OnUserBanned(string name, string id, string address, string reason)
+        void OnUserBanned(string name, string id, string address, string reason)
         {
             ulong steamId;
             bool parsed = ulong.TryParse(id, out steamId);
 
-            if (_config.Categories.Connection)
-            {
+            if (config.Categories.Connection)
                 EnqueueEvent("player_banned", "connection", id, name, null,
                     new Dictionary<string, object> { { "address", address ?? "" }, { "reason", reason ?? "" } });
-            }
 
-            if (parsed && _suppressBanReport.Contains(steamId)) return;
+            if (parsed && SkipBanReport.Contains(steamId)) return;
 
-            // console ban (ban / banid): report it so it shows in the ban list
+            // console ban
             ReportBans(new List<object>
             {
                 new Dictionary<string, object>
@@ -765,21 +674,17 @@ namespace Oxide.Plugins
             }, "console ban", id);
         }
 
-        // also fires for "unban" typed in the server console, which the backend
-        // would never hear about otherwise. without this report the ip_bans row
-        // stays and protection.ts bans the player again on his next connect
-        private void OnUserUnbanned(string name, string id, string ipAddress)
+        // console unban, otherwise backend bans again on connect
+        void OnUserUnbanned(string name, string id, string ipAddress)
         {
             ulong steamId;
             bool parsed = ulong.TryParse(id, out steamId);
 
-            if (_config.Categories.Connection)
-            {
+            if (config.Categories.Connection)
                 EnqueueEvent("player_unbanned", "connection", id, name, null,
                     new Dictionary<string, object> { { "address", ipAddress ?? "" } });
-            }
 
-            if (parsed && _suppressUnbanReport.Contains(steamId)) return;
+            if (parsed && SkipUnbanReport.Contains(steamId)) return;
 
             string payload = JsonConvert.SerializeObject(new Dictionary<string, object>
             {
@@ -794,9 +699,7 @@ namespace Oxide.Plugins
             });
         }
 
-        // the backend only inserts what it doesn't know yet, so the startup
-        // backfill and single console bans use the same call
-        private void ReportBans(List<object> bans, string label, string logId)
+        void ReportBans(List<object> bans, string label, string logId)
         {
             if (bans == null || bans.Count == 0) return;
             string payload = JsonConvert.SerializeObject(new Dictionary<string, object> { { "bans", bans } });
@@ -809,10 +712,8 @@ namespace Oxide.Plugins
             });
         }
 
-        // on load: push the server's own ban list (users.cfg) once, so console
-        // bans and bans from before SA show up in the dashboard. everything goes
-        // over as permanent, ended time bans are left out (the sweep removes them)
-        private void SyncExistingBans()
+        // push users.cfg bans once on load
+        void SyncExistingBans()
         {
             try
             {
@@ -840,14 +741,12 @@ namespace Oxide.Plugins
                 PrintWarning($"Ban backfill failed: {ex.Message}");
             }
         }
-
         #endregion
 
         #region Chat
-
-        private void LogChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel, bool blocked = false)
+        void LogChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel, bool blocked = false)
         {
-            if (!_config.Categories.Chat) return;
+            if (!config.Categories.Chat) return;
             var data = new Dictionary<string, object>
             {
                 { "channel", channel.ToString() },
@@ -858,11 +757,10 @@ namespace Oxide.Plugins
                 player.UserIDString, player.displayName, null, data);
         }
 
-        private object OnPlayerChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel)
+        object OnPlayerChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel)
         {
             if (player == null || string.IsNullOrEmpty(message)) return null;
 
-            // team chat is never muted
             if (channel == ConVar.Chat.ChatChannel.Team)
             {
                 LogChat(player, message, channel);
@@ -876,16 +774,14 @@ namespace Oxide.Plugins
                 return true;
             }
 
-            // only global chat is resent by hand below. clan, cards and local chat
-            // keep rust's own delivery, otherwise they would reach everyone
-            if (_activeMutes.Count == 0 || channel != ConVar.Chat.ChatChannel.Global)
+            // only global gets resent by hand
+            if (MuteList.Count == 0 || channel != ConVar.Chat.ChatChannel.Global)
             {
                 LogChat(player, message, channel);
                 return null;
             }
 
-            // someone is muted: cancel the broadcast and send it to everyone
-            // except the muted listeners ourselves
+            // muted listeners: send it ourselves
             try
             {
                 var senderId = player.userID;
@@ -895,17 +791,13 @@ namespace Oxide.Plugins
                 {
                     if (listener == null || !listener.IsConnected) continue;
                     if (listener.userID != senderId && IsChatMuted(listener.userID)) continue;
-                    // chat.add2 = channel, sender id, text, name, name color. the
-                    // client shows name and avatar like a normal message (the old
-                    // chat.add has no name, so both went missing)
+                    // chat.add2 = channel, id, text, name, colour
                     listener.SendConsoleCommand("chat.add2", (int)channel, player.UserIDString, message, senderName, color);
                 }
-                // keep rust's own console line
                 Puts($"[CHAT] {senderName} ({senderId}): {message}");
             }
             catch (Exception ex)
             {
-                // better the original message than nobody hearing anything
                 PrintWarning($"Resending chat by hand failed: {ex.Message}");
                 LogChat(player, message, channel);
                 return null;
@@ -914,12 +806,10 @@ namespace Oxide.Plugins
             LogChat(player, message, channel);
             return true;
         }
-
         #endregion
 
         #region Combat
-
-        private void OnEntityDeath(BaseCombatEntity entity, HitInfo info)
+        void OnEntityDeath(BaseCombatEntity entity, HitInfo info)
         {
             if (entity == null) return;
 
@@ -927,7 +817,7 @@ namespace Oxide.Plugins
             if (victim != null)
             {
                 EndLoot(victim.userID);
-                if (!_config.Categories.Combat) return;
+                if (!config.Categories.Combat) return;
 
                 var attacker = info?.InitiatorPlayer;
                 var data = new Dictionary<string, object>
@@ -950,50 +840,45 @@ namespace Oxide.Plugins
                 return;
             }
 
-            if (_config.Categories.Loot)
+            if (config.Categories.Loot)
             {
-                // the raid part below has to run even if this one fails
                 try { OnStorageDeath(entity, info); }
                 catch (Exception ex) { PrintWarning($"Logging a destroyed box failed: {ex.Message}"); }
             }
 
-            if (!_config.Categories.Raid || !IsStructuralTarget(entity)) return;
+            if (!config.Categories.Raid || !IsStructuralTarget(entity)) return;
 
             var raider = info?.InitiatorPlayer;
             if (raider == null)
             {
-                // parts that fall down after the wall under them was blown
+                // collapse
                 TryAttributeCollapse(entity);
                 return;
             }
             if (!IsSelfOrTeammate(raider, entity)) MarkBuildingRaided(entity, raider);
             RecordRaidDamage(raider, entity, info, destroyed: true);
             RecordEntityDamage(raider, entity, info, destroyed: true);
-            // entity_destroyed went out in RecordEntityDamage, the bucket can go
             DropEntityBucket(EntityKey(raider, entity));
         }
 
-        // runs for every bit of damage on the server, bleeding and hunger
-        // included, so the way out for "not ours" has to stay short
-        private object OnEntityTakeDamage(BaseCombatEntity entity, HitInfo info)
+        // hot path, keep it cheap
+        object OnEntityTakeDamage(BaseCombatEntity entity, HitInfo info)
         {
             if (entity == null) return null;
 
-            // god mode while the welcome screen or the discord gate is up,
-            // whatever the raid category says
-            if (_welcomeActive.Count > 0 || _discordGateActive.Count > 0)
+            // god mode while welcome / gate is up
+            if (WelcomeOpen.Count > 0 || GateOpen.Count > 0)
             {
                 var held = entity as BasePlayer;
-                if (held != null && (_welcomeActive.Contains(held.userID) || _discordGateActive.Contains(held.userID)))
+                if (held != null && (WelcomeOpen.Contains(held.userID) || GateOpen.Contains(held.userID)))
                     return true;
             }
 
-            if (info == null || !_config.Categories.Raid || !IsStructuralTarget(entity)) return null;
+            if (info == null || !config.Categories.Raid || !IsStructuralTarget(entity)) return null;
             var attacker = info.InitiatorPlayer;
             if (attacker == null) return null; // decay, npcs
 
-            // the base bucket (raid_damage) only takes explosives and fire, a few
-            // bullets would just be noise there. the per entity bucket takes all
+            // explosives + fire only for raid_damage
             if (IsExplosiveDamage(info))
             {
                 if (!IsSelfOrTeammate(attacker, entity)) MarkBuildingRaided(entity, attacker);
@@ -1003,17 +888,15 @@ namespace Oxide.Plugins
             return null;
         }
 
-        // some entities only fire OnEntityKill, some fire both. MarkDestroyed
-        // makes sure only one entity_destroyed goes out per net id.
         // only subscribed while there are damage buckets
-        private void OnEntityKill(BaseNetworkable networkable)
+        void OnEntityKill(BaseNetworkable networkable)
         {
-            if (_entityDamage.Count == 0) return;
+            if (EntityDamage.Count == 0) return;
             var entity = networkable as BaseCombatEntity;
             if (entity == null || entity.net == null || !IsStructuralTarget(entity)) return;
 
             EntityDamageState recent;
-            if (!_lastHitOn.TryGetValue(entity.net.ID.Value, out recent)) return;
+            if (!LastHit.TryGetValue(entity.net.ID.Value, out recent)) return;
             if (MarkDestroyed(recent.EntityNetId))
             {
                 EmitEntity(recent, true);
@@ -1021,79 +904,64 @@ namespace Oxide.Plugins
             }
         }
 
-        // autosave every few minutes: a good moment to push open raid buckets out
-        private void OnServerSave()
+        void OnServerSave()
         {
-            if (_raids.Count == 0 && _entityDamage.Count == 0) return;
+            if (Raids.Count == 0 && EntityDamage.Count == 0) return;
             FlushAllRaids();
             FlushAllEntityDamage();
         }
 
-        private void OnServerShutdown()
+        void OnServerShutdown()
         {
             FlushAllRaids();
             FlushAllEntityDamage();
             FlushBuffer(true);
         }
-
         #endregion
 
         #region Loot + building
+        // loot tracking: containers of looted entity are diffed on the next tick
+        // own boxes -> box_*, world loot -> loot_opened / item_taken
 
-        // Loot is tracked live. OnLootEntity registers the item containers of the
-        // looted entity. every item that enters or leaves one of them (or the
-        // looter's own inventory) marks the box dirty, and on the next tick the
-        // box is counted again and compared with what it held before. the
-        // difference is what that player took or put in.
-        //
-        // containers a player built, and the loot bag a destroyed one drops, log
-        // box_opened / box_taken / box_deposited / box_destroyed under the
-        // entity's net id, so the dashboard can rebuild a box's history. world
-        // loot (crates, barrels, corpses, backpacks) logs loot_opened / item_taken.
-
-        private class Looter
+        class Looter
         {
             public string Name;
-            public Dictionary<string, int> Inventory;   // machines only
+            public Dictionary<string, int> Inventory; // machines only
         }
 
-        private class TrackedBox
+        class TrackedBox
         {
             public BaseEntity Entity;
-            public ulong Id;            // net id of the looted entity
-            public ulong LogId;         // id the events are filed under (the origin box for a loot bag)
+            public ulong Id; // net id of the looted entity
+            public ulong LogId; // origin box for a loot bag
             public string Prefab;
-            public string Kind;         // storage / corpse / backpack / drop
+            public string Kind; // storage / corpse / backpack / drop
             public ulong OwnerId;
             public string OwnerName;
             public Vector3 Position;
             public bool PlayerOwned;
-            public bool Machine;        // oven, recycler, mixing table ...
-            public ulong CorpseOf;      // corpse / backpack: whose it was
+            public bool Machine; // oven, recycler, mixing table ...
+            public ulong CorpseOf; // corpse / backpack: whose it was
             public readonly List<ItemContainer> Containers = new List<ItemContainer>();
             public Dictionary<string, int> Baseline = new Dictionary<string, int>();
             public readonly Dictionary<ulong, Looter> Looters = new Dictionary<ulong, Looter>();
-            // item ids of single items that moved in / out since the last diff
             public readonly Dictionary<string, List<ulong>> UidsIn = new Dictionary<string, List<ulong>>();
             public readonly Dictionary<string, List<ulong>> UidsOut = new Dictionary<string, List<ulong>>();
-            // stacks on the origin list: item id and amount, only to tag the
-            // event. the amount itself still comes from counting
             public readonly Dictionary<string, Dictionary<ulong, int>> StackIn = new Dictionary<string, Dictionary<ulong, int>>();
             public readonly Dictionary<string, Dictionary<ulong, int>> StackOut = new Dictionary<string, Dictionary<ulong, int>>();
-            // item keys that moved since the last diff, per actor (0 = not known yet)
+            // actor 0 = unknown
             public readonly Dictionary<ulong, HashSet<string>> Dirty = new Dictionary<ulong, HashSet<string>>();
         }
 
-        // who last took a single item out of their inventory, so a drop right
-        // after can be put on them
-        private class RecentRemoval
+        // last item taken out of an inventory
+        class RecentRemoval
         {
             public ulong Player;
             public string Name;
             public DateTime At;
         }
 
-        private class DropOrigin
+        class DropOrigin
         {
             public ulong BoxId;
             public string Prefab;
@@ -1102,21 +970,19 @@ namespace Oxide.Plugins
             public DateTime At;
         }
 
-        private readonly Dictionary<ulong, TrackedBox> _boxes = new Dictionary<ulong, TrackedBox>();          // entity net id
-        private readonly Dictionary<ulong, TrackedBox> _boxByContainer = new Dictionary<ulong, TrackedBox>(); // ItemContainer uid
-        private readonly Dictionary<ulong, ulong> _lootingBox = new Dictionary<ulong, ulong>();               // player, entity net id
-        private readonly List<TrackedBox> _dirtyBoxes = new List<TrackedBox>();
-        private readonly List<TrackedBox> _diffWork = new List<TrackedBox>();
-        private bool _diffScheduled;
-        private Action _processDiffs;
-        private readonly Dictionary<ulong, DropOrigin> _dropOrigins = new Dictionary<ulong, DropOrigin>();    // loot bag net id
-        private readonly Dictionary<ulong, RecentRemoval> _recentRemovals = new Dictionary<ulong, RecentRemoval>(); // item uid
+        readonly Dictionary<ulong, TrackedBox> Boxes = new Dictionary<ulong, TrackedBox>(); // entity net id
+        readonly Dictionary<ulong, TrackedBox> BoxByContainer = new Dictionary<ulong, TrackedBox>(); // ItemContainer uid
+        readonly Dictionary<ulong, ulong> Looting = new Dictionary<ulong, ulong>(); // player, entity net id
+        readonly List<TrackedBox> DirtyBoxes = new List<TrackedBox>();
+        readonly List<TrackedBox> DiffWork = new List<TrackedBox>();
+        bool diffScheduled;
+        Action processDiffs;
+        readonly Dictionary<ulong, DropOrigin> DropOrigins = new Dictionary<ulong, DropOrigin>(); // loot bag net id
+        readonly Dictionary<ulong, RecentRemoval> RecentRemovals = new Dictionary<ulong, RecentRemoval>(); // item uid
 
-        // shortname. blueprints get ".blueprint" behind the item they unlock,
-        // built once per item id
-        private static readonly Dictionary<int, string> BlueprintKeys = new Dictionary<int, string>();
+        static readonly Dictionary<int, string> BlueprintKeys = new Dictionary<int, string>();
 
-        private static string ItemKey(Item item)
+        static string ItemKey(Item item)
         {
             if (item == null || item.info == null) return null;
             int bp = item.blueprintTarget;
@@ -1132,7 +998,7 @@ namespace Oxide.Plugins
             return item.info.shortname;
         }
 
-        private static Dictionary<string, int> CountItems(List<ItemContainer> containers)
+        static Dictionary<string, int> CountItems(List<ItemContainer> containers)
         {
             var counts = new Dictionary<string, int>();
             foreach (var c in containers)
@@ -1150,7 +1016,7 @@ namespace Oxide.Plugins
             return counts;
         }
 
-        private static Dictionary<string, int> CountPlayerItems(BasePlayer player)
+        static Dictionary<string, int> CountPlayerItems(BasePlayer player)
         {
             if (player == null || player.inventory == null) return new Dictionary<string, int>();
             return CountItems(new List<ItemContainer>
@@ -1161,7 +1027,7 @@ namespace Oxide.Plugins
             });
         }
 
-        private static void CollectContainers(BaseEntity entity, List<ItemContainer> list)
+        static void CollectContainers(BaseEntity entity, List<ItemContainer> list)
         {
             var storage = entity as StorageContainer;
             if (storage != null && storage.inventory != null) list.Add(storage.inventory);
@@ -1175,15 +1041,14 @@ namespace Oxide.Plugins
             if (drop != null && drop.inventory != null) list.Add(drop.inventory);
         }
 
-        // machines change their own contents (smelting, recycling, mixing,
-        // research), so only the player's side of a move counts there
-        private static readonly string[] MachinePrefabParts =
+        // machines change their own contents
+        static readonly string[] MachinePrefabParts =
         {
             "mixingtable", "researchtable", "composter", "repairbench", "workbench",
             "planter", "trough", "generator", "fuel"
         };
 
-        private static bool IsMachine(BaseEntity entity)
+        static bool IsMachine(BaseEntity entity)
         {
             if (entity is BaseOven || entity is Recycler) return true;
             var prefab = entity.ShortPrefabName ?? "";
@@ -1192,7 +1057,7 @@ namespace Oxide.Plugins
             return false;
         }
 
-        private TrackedBox CreateBox(BaseEntity entity, ulong netId)
+        TrackedBox CreateBox(BaseEntity entity, ulong netId)
         {
             var box = new TrackedBox
             {
@@ -1206,8 +1071,6 @@ namespace Oxide.Plugins
                 Machine = IsMachine(entity)
             };
 
-            // corpses and backpacks of killed players are ordinary pvp loot and
-            // stay in the normal loot log
             var corpse = entity as LootableCorpse;
             if (corpse != null)
             {
@@ -1219,9 +1082,8 @@ namespace Oxide.Plugins
             if (drop != null)
             {
                 DropOrigin origin;
-                if (_dropOrigins.TryGetValue(netId, out origin))
+                if (DropOrigins.TryGetValue(netId, out origin))
                 {
-                    // the bag a destroyed box dropped: filed under that box
                     box.Kind = "drop";
                     box.LogId = origin.BoxId;
                     box.Prefab = origin.Prefab;
@@ -1241,33 +1103,31 @@ namespace Oxide.Plugins
             return box;
         }
 
-        private void RegisterBox(TrackedBox box)
+        void RegisterBox(TrackedBox box)
         {
-            _boxes[box.Id] = box;
+            Boxes[box.Id] = box;
             foreach (var c in box.Containers)
-                if (c != null) _boxByContainer[c.uid.Value] = box;
+                if (c != null) BoxByContainer[c.uid.Value] = box;
             SetItemAddHook(true);
         }
 
-        // Housekeeping switches the add hook off again once nothing is open
-        private void ReleaseBox(TrackedBox box)
+        void ReleaseBox(TrackedBox box)
         {
-            _boxes.Remove(box.Id);
+            Boxes.Remove(box.Id);
             foreach (var c in box.Containers)
-                if (c != null) _boxByContainer.Remove(c.uid.Value);
+                if (c != null) BoxByContainer.Remove(c.uid.Value);
             foreach (var pid in box.Looters.Keys)
-                _lootingBox.Remove(pid);
+                Looting.Remove(pid);
             box.Looters.Clear();
             if (box.Dirty.Count > 0)
             {
                 box.Dirty.Clear();
-                _dirtyBoxes.Remove(box);
+                DirtyBoxes.Remove(box);
             }
         }
 
-        // owner / team / authed (tool cupboard) / foreign, "world" for loot
-        // nobody built
-        private static string Relation(BasePlayer player, ulong ownerId, BaseEntity entity)
+        // owner / team / authed / foreign / world
+        static string Relation(BasePlayer player, ulong ownerId, BaseEntity entity)
         {
             if (player == null) return "unknown";
             if (!IsRealSteamId(ownerId)) return "world";
@@ -1282,7 +1142,7 @@ namespace Oxide.Plugins
             return "foreign";
         }
 
-        private Dictionary<string, object> BoxData(TrackedBox box)
+        Dictionary<string, object> BoxData(TrackedBox box)
         {
             var data = new Dictionary<string, object>
             {
@@ -1303,9 +1163,9 @@ namespace Oxide.Plugins
             return data;
         }
 
-        private void OnLootEntity(BasePlayer player, BaseEntity entity)
+        void OnLootEntity(BasePlayer player, BaseEntity entity)
         {
-            if (!_config.Categories.Loot || player == null || entity == null) return;
+            if (!config.Categories.Loot || player == null || entity == null) return;
 
             ulong pid = player.userID;
             EndLoot(pid);
@@ -1313,11 +1173,8 @@ namespace Oxide.Plugins
             ulong netId = entity.net.ID.Value;
 
             TrackedBox box;
-            if (_boxes.TryGetValue(netId, out box))
-            {
-                // someone else has it open already: settle their moves first
+            if (Boxes.TryGetValue(netId, out box))
                 FlushBoxDiffs(box);
-            }
             else
             {
                 box = CreateBox(entity, netId);
@@ -1330,7 +1187,7 @@ namespace Oxide.Plugins
                 Name = player.displayName ?? "",
                 Inventory = box.Machine ? CountPlayerItems(player) : null
             };
-            _lootingBox[pid] = netId;
+            Looting[pid] = netId;
 
             var data = BoxData(box);
             if (box.PlayerOwned)
@@ -1346,22 +1203,20 @@ namespace Oxide.Plugins
                 EnqueueEvent("loot_opened", "loot", player.UserIDString, player.displayName, null, data);
             }
 
-            // some entities hand the player extra containers we don't know by
-            // type. pick those up once the loot panel is filled
             NextTick(() => AdoptLootContainers(player, box));
         }
 
-        private void AdoptLootContainers(BasePlayer player, TrackedBox box)
+        void AdoptLootContainers(BasePlayer player, TrackedBox box)
         {
             if (player == null || player.inventory == null || player.inventory.loot == null) return;
-            if (!_boxes.ContainsKey(box.Id) || !box.Looters.ContainsKey(player.userID)) return;
+            if (!Boxes.ContainsKey(box.Id) || !box.Looters.ContainsKey(player.userID)) return;
             var looted = player.inventory.loot.containers;
             if (looted == null) return;
             foreach (var c in looted)
             {
-                if (c == null || box.Containers.Contains(c) || _boxByContainer.ContainsKey(c.uid.Value)) continue;
+                if (c == null || box.Containers.Contains(c) || BoxByContainer.ContainsKey(c.uid.Value)) continue;
                 box.Containers.Add(c);
-                _boxByContainer[c.uid.Value] = box;
+                BoxByContainer[c.uid.Value] = box;
                 foreach (var kv in CountItems(new List<ItemContainer> { c }))
                 {
                     int have;
@@ -1371,25 +1226,23 @@ namespace Oxide.Plugins
             }
         }
 
-        private void OnPlayerLootEnd(PlayerLoot loot)
+        void OnPlayerLootEnd(PlayerLoot loot)
         {
             if (loot == null) return;
             var player = loot.GetComponent<BasePlayer>();
             if (player != null) EndLoot(player.userID);
         }
 
-        private void EndLoot(ulong pid)
+        void EndLoot(ulong pid)
         {
             ulong netId;
-            if (!_lootingBox.TryGetValue(pid, out netId)) return;
-            _lootingBox.Remove(pid);
+            if (!Looting.TryGetValue(pid, out netId)) return;
+            Looting.Remove(pid);
             TrackedBox box;
-            if (!_boxes.TryGetValue(netId, out box)) return;
+            if (!Boxes.TryGetValue(netId, out box)) return;
             try
             {
                 FlushBoxDiffs(box);
-                // safety net: anything that moved without a hook while this
-                // player was alone at a normal box
                 if (!box.Machine && box.Looters.Count == 1 && box.Looters.ContainsKey(pid))
                     DiffBox(box, pid, null);
             }
@@ -1401,25 +1254,20 @@ namespace Oxide.Plugins
             if (box.Looters.Count == 0) ReleaseBox(box);
         }
 
-        private void OnItemAddedToContainer(ItemContainer container, Item item) => TrackItemMove(container, item, true);
+        void OnItemAddedToContainer(ItemContainer container, Item item) => TrackItemMove(container, item, true);
 
-        private void OnItemRemovedFromContainer(ItemContainer container, Item item) => TrackItemMove(container, item, false);
+        void OnItemRemovedFromContainer(ItemContainer container, Item item) => TrackItemMove(container, item, false);
 
-        // weapons, armour, tools ... everything that doesn't stack keeps its
-        // item id for its whole life and can be followed from hand to hand
-        private static bool IsSingle(Item item)
-        {
-            return item != null && item.info != null && item.info.stackable <= 1;
-        }
+        static bool IsSingle(Item item) => item != null && item.info != null && item.info.stackable <= 1;
 
-        private static List<string> UidStrings(List<ulong> uids)
+        static List<string> UidStrings(List<ulong> uids)
         {
             var list = new List<string>(uids.Count);
             foreach (var u in uids) list.Add(u.ToString());
             return list;
         }
 
-        private static List<ulong> TakeUids(Dictionary<string, List<ulong>> map, string key)
+        static List<ulong> TakeUids(Dictionary<string, List<ulong>> map, string key)
         {
             List<ulong> list;
             if (!map.TryGetValue(key, out list)) return null;
@@ -1427,19 +1275,19 @@ namespace Oxide.Plugins
             return list.Count > 0 ? list : null;
         }
 
-        // runs for every item move on the server, keep the common case cheap
-        private void TrackItemMove(ItemContainer container, Item item, bool added)
+        // hot path
+        void TrackItemMove(ItemContainer container, Item item, bool added)
         {
             if (container == null || item == null) return;
-            if (added && _pendingSplit != null) MatchSplit(item, container);
+            if (added && pendingSplit != null) MatchSplit(item, container);
             var owner = container.playerOwner;
-            // npcs drop their gear on death too, only real players matter
+            // real players only
             if (!added && owner != null && IsTracked(item) && IsRealSteamId(owner.userID))
                 RememberPlayerRemoval(owner, item);
-            if (_boxes.Count == 0) return;
+            if (Boxes.Count == 0) return;
 
             TrackedBox box;
-            if (_boxByContainer.TryGetValue(container.uid.Value, out box))
+            if (BoxByContainer.TryGetValue(container.uid.Value, out box))
             {
                 if (box.Machine) return;
                 var key = ItemKey(item);
@@ -1452,11 +1300,7 @@ namespace Oxide.Plugins
                     list.Add(item.uid.Value);
                 }
                 else if (IsOriginItem(item))
-                {
                     NoteStack(added ? box.StackIn : box.StackOut, key, item.uid.Value, item.amount);
-                }
-                // with one looter it's his. with several, the player side of
-                // the move tells us who (actor 0 = settle later)
                 ulong only = 0;
                 if (box.Looters.Count == 1)
                     foreach (var k in box.Looters.Keys) only = k;
@@ -1466,11 +1310,11 @@ namespace Oxide.Plugins
 
             if (owner == null) return;
             ulong netId;
-            if (_lootingBox.TryGetValue(owner.userID, out netId) && _boxes.TryGetValue(netId, out box))
+            if (Looting.TryGetValue(owner.userID, out netId) && Boxes.TryGetValue(netId, out box))
                 MarkDirty(box, owner.userID, ItemKey(item));
         }
 
-        private void MarkDirty(TrackedBox box, ulong actor, string key)
+        void MarkDirty(TrackedBox box, ulong actor, string key)
         {
             if (key == null) return;
             if (box.Machine && actor == 0) return;
@@ -1479,47 +1323,45 @@ namespace Oxide.Plugins
             {
                 keys = new HashSet<string>();
                 box.Dirty[actor] = keys;
-                if (box.Dirty.Count == 1) _dirtyBoxes.Add(box);
+                if (box.Dirty.Count == 1) DirtyBoxes.Add(box);
             }
             keys.Add(key);
-            if (!_diffScheduled)
+            if (!diffScheduled)
             {
-                _diffScheduled = true;
-                NextTick(_processDiffs);
+                diffScheduled = true;
+                NextTick(processDiffs);
             }
         }
 
-        private void ProcessPendingDiffs()
+        void ProcessPendingDiffs()
         {
-            _diffScheduled = false;
-            if (_dirtyBoxes.Count == 0) return;
-            _diffWork.Clear();
-            _diffWork.AddRange(_dirtyBoxes);
-            _dirtyBoxes.Clear();
-            foreach (var box in _diffWork) RunDiffs(box);
-            _diffWork.Clear();
+            diffScheduled = false;
+            if (DirtyBoxes.Count == 0) return;
+            DiffWork.Clear();
+            DiffWork.AddRange(DirtyBoxes);
+            DirtyBoxes.Clear();
+            foreach (var box in DiffWork) RunDiffs(box);
+            DiffWork.Clear();
         }
 
-        private void FlushBoxDiffs(TrackedBox box)
+        void FlushBoxDiffs(TrackedBox box)
         {
             if (box.Dirty.Count == 0) return;
-            _dirtyBoxes.Remove(box);
+            DirtyBoxes.Remove(box);
             RunDiffs(box);
         }
 
-        // named players first, the unattributed rest afterwards: by then the
-        // player side has usually settled the same item already
-        private void RunDiffs(TrackedBox box)
+        // named players first
+        void RunDiffs(TrackedBox box)
         {
             if (box.Dirty.Count == 0) return;
             var work = new List<KeyValuePair<ulong, HashSet<string>>>(box.Dirty);
             box.Dirty.Clear();
-            if (!_boxes.ContainsKey(box.Id)) return;
+            if (!Boxes.ContainsKey(box.Id)) return;
             if (work.Count > 1)
                 work.Sort((a, b) => (a.Key == 0 ? 1 : 0).CompareTo(b.Key == 0 ? 1 : 0));
             foreach (var p in work)
             {
-                // one bad diff must not swallow the others
                 try
                 {
                     if (box.Machine) DiffMachine(box, p.Key, p.Value);
@@ -1532,7 +1374,7 @@ namespace Oxide.Plugins
             }
         }
 
-        private void DiffBox(TrackedBox box, ulong actor, HashSet<string> keys)
+        void DiffBox(TrackedBox box, ulong actor, HashSet<string> keys)
         {
             if (box.Entity == null || box.Entity.IsDestroyed) return;
             var now = CountItems(box.Containers);
@@ -1554,8 +1396,6 @@ namespace Oxide.Plugins
                 now.TryGetValue(key, out after);
                 if (after > 0) box.Baseline[key] = after; else box.Baseline.Remove(key);
 
-                // single items: the ids say exactly what went where. an id that
-                // left and came back in the same tick only changed its slot
                 var outU = TakeUids(box.UidsOut, key);
                 var inU = TakeUids(box.UidsIn, key);
                 if (outU != null && inU != null)
@@ -1580,10 +1420,8 @@ namespace Oxide.Plugins
             }
         }
 
-        // machines: the player's inventory is the truth for the amount, the
-        // machine only confirms the direction. crafting that finishes while the
-        // panel is open grows the inventory but not from the machine, ignored
-        private void DiffMachine(TrackedBox box, ulong actor, HashSet<string> keys)
+        // machines - inventory is the truth
+        void DiffMachine(TrackedBox box, ulong actor, HashSet<string> keys)
         {
             Looter looter;
             if (actor == 0 || !box.Looters.TryGetValue(actor, out looter) || looter.Inventory == null) return;
@@ -1609,7 +1447,7 @@ namespace Oxide.Plugins
             }
         }
 
-        private void EmitBoxChange(TrackedBox box, ulong actor, string key, int delta, bool ambiguous, List<ulong> uids, bool stack = false)
+        void EmitBoxChange(TrackedBox box, ulong actor, string key, int delta, bool ambiguous, List<ulong> uids, bool stack = false)
         {
             if (delta == 0) return;
             Looter looter;
@@ -1634,16 +1472,15 @@ namespace Oxide.Plugins
             }
             else if (delta < 0)
             {
-                // world loot: only what was taken
+                // world loot
                 data.Remove("kind");
                 data.Remove("container_id");
                 EnqueueEvent("item_taken", "loot", actorId, name, null, data);
             }
         }
 
-        // a player built storage dies: log what was inside and who did it, then
-        // watch for the loot bag the contents fall into
-        private void OnStorageDeath(BaseCombatEntity entity, HitInfo info)
+        // player storage destroyed
+        void OnStorageDeath(BaseCombatEntity entity, HitInfo info)
         {
             var storage = entity as StorageContainer;
             if (storage == null || storage.inventory == null || entity.net == null) return;
@@ -1652,7 +1489,7 @@ namespace Oxide.Plugins
             ulong netId = entity.net.ID.Value;
 
             TrackedBox tracked;
-            if (_boxes.TryGetValue(netId, out tracked))
+            if (Boxes.TryGetValue(netId, out tracked))
             {
                 FlushBoxDiffs(tracked);
                 ReleaseBox(tracked);
@@ -1685,15 +1522,12 @@ namespace Oxide.Plugins
                 data["relation"] = TrustRelation(attacker, owner, entity, data);
             }
             else
-            {
                 data["relation"] = "unknown";
-            }
             EnqueueEvent("box_destroyed", "loot", attacker?.UserIDString, attacker?.displayName, owner.ToString(), data);
 
             if (contents.Count == 0) return;
 
-            // the bag spawns while the box dies. remember what was lying around
-            // before, a moment later the new bag is ours
+            // loot bag spawns right after
             var before = new HashSet<ulong>();
             foreach (var d in NearbyDrops(pos)) before.Add(d.net.ID.Value);
             var origin = new DropOrigin
@@ -1709,13 +1543,13 @@ namespace Oxide.Plugins
                 foreach (var d in NearbyDrops(pos))
                 {
                     ulong id = d.net.ID.Value;
-                    if (!before.Contains(id) && !_dropOrigins.ContainsKey(id)) _dropOrigins[id] = origin;
+                    if (!before.Contains(id) && !DropOrigins.ContainsKey(id)) DropOrigins[id] = origin;
                 }
                 PruneDropOrigins();
             });
         }
 
-        private static List<DroppedItemContainer> NearbyDrops(Vector3 pos)
+        static List<DroppedItemContainer> NearbyDrops(Vector3 pos)
         {
             var found = new List<DroppedItemContainer>();
             Vis.Entities(pos, 4f, found);
@@ -1723,16 +1557,15 @@ namespace Oxide.Plugins
             return found;
         }
 
-        private void PruneDropOrigins()
+        void PruneDropOrigins()
         {
-            if (_dropOrigins.Count < 200) return;
+            if (DropOrigins.Count < 200) return;
             var cutoff = DateTime.UtcNow.AddHours(-3);
-            foreach (var k in _dropOrigins.Where(kv => kv.Value.At < cutoff).Select(kv => kv.Key).ToList())
-                _dropOrigins.Remove(k);
+            foreach (var k in DropOrigins.Where(kv => kv.Value.At < cutoff).Select(kv => kv.Key).ToList())
+                DropOrigins.Remove(k);
         }
 
-        // the dashboard wants to look into a box right now
-        private void InspectContainer(PendingCommand cmd)
+        void InspectContainer(PendingCommand cmd)
         {
             var data = new Dictionary<string, object>
             {
@@ -1747,9 +1580,7 @@ namespace Oxide.Plugins
                 entity = BaseNetworkable.serverEntities.Find(new NetworkableId(id)) as BaseEntity;
 
             if (entity == null || entity.IsDestroyed)
-            {
                 data["found"] = false;
-            }
             else
             {
                 var containers = new List<ItemContainer>();
@@ -1792,40 +1623,37 @@ namespace Oxide.Plugins
             EnqueueEvent("box_snapshot", "loot", null, null, targetId, data);
         }
 
-        // single items on the ground
+        // dropped items
 
-        private void RememberPlayerRemoval(BasePlayer player, Item item)
+        void RememberPlayerRemoval(BasePlayer player, Item item)
         {
-            if (_recentRemovals.Count > 300)
+            if (RecentRemovals.Count > 300)
             {
                 var cutoff = DateTime.UtcNow.AddSeconds(-10);
-                foreach (var k in _recentRemovals.Where(kv => kv.Value.At < cutoff).Select(kv => kv.Key).ToList())
-                    _recentRemovals.Remove(k);
-                if (_recentRemovals.Count > 300) _recentRemovals.Clear();
+                foreach (var k in RecentRemovals.Where(kv => kv.Value.At < cutoff).Select(kv => kv.Key).ToList())
+                    RecentRemovals.Remove(k);
+                if (RecentRemovals.Count > 300) RecentRemovals.Clear();
             }
-            // moving a weapon between belt and main removes it every time, reuse the entry
             RecentRemoval r;
-            if (!_recentRemovals.TryGetValue(item.uid.Value, out r))
+            if (!RecentRemovals.TryGetValue(item.uid.Value, out r))
             {
                 r = new RecentRemoval();
-                _recentRemovals[item.uid.Value] = r;
+                RecentRemovals[item.uid.Value] = r;
             }
             r.Player = player.userID;
             r.Name = player.displayName ?? "";
             r.At = DateTime.UtcNow;
         }
 
-        // only drops we can put on a player. barrels and npcs drop things too,
-        // that would just be noise
-        private void OnItemDropped(Item item, BaseEntity entity)
+        // only player drops
+        void OnItemDropped(Item item, BaseEntity entity)
         {
-            if (!_config.Categories.Loot || !IsTracked(item)) return;
-            // part of a stack thrown on the ground: the new stack is born here
-            if (_pendingSplit != null) MatchSplit(item, null);
+            if (!config.Categories.Loot || !IsTracked(item)) return;
+            if (pendingSplit != null) MatchSplit(item, null);
             RecentRemoval r;
             ulong uid = item.uid.Value;
-            if (!_recentRemovals.TryGetValue(uid, out r) || (DateTime.UtcNow - r.At).TotalSeconds > 5) return;
-            _recentRemovals.Remove(uid);
+            if (!RecentRemovals.TryGetValue(uid, out r) || (DateTime.UtcNow - r.At).TotalSeconds > 5) return;
+            RecentRemovals.Remove(uid);
             var data = new Dictionary<string, object>
             {
                 { "item", ItemKey(item) },
@@ -1837,9 +1665,9 @@ namespace Oxide.Plugins
             EnqueueEvent("item_dropped", "loot", r.Player.ToString(), r.Name, null, data);
         }
 
-        private void OnItemPickup(Item item, BasePlayer player)
+        void OnItemPickup(Item item, BasePlayer player)
         {
-            if (!_config.Categories.Loot || player == null || !IsTracked(item)) return;
+            if (!config.Categories.Loot || player == null || !IsTracked(item)) return;
             var data = new Dictionary<string, object>
             {
                 { "item", ItemKey(item) },
@@ -1851,9 +1679,9 @@ namespace Oxide.Plugins
             EnqueueEvent("item_picked_up", "loot", player.UserIDString, player.displayName, null, data);
         }
 
-        // where is item <id> right now (the dashboard asks)
+        // locate item
 
-        private static Item FindItemIn(ItemContainer container, ulong uid, int depth = 0)
+        static Item FindItemIn(ItemContainer container, ulong uid, int depth = 0)
         {
             if (container == null || container.itemList == null || depth > 3) return null;
             foreach (var item in container.itemList)
@@ -1866,7 +1694,7 @@ namespace Oxide.Plugins
             return null;
         }
 
-        private void LocateItem(PendingCommand cmd)
+        void LocateItem(PendingCommand cmd)
         {
             var data = new Dictionary<string, object>
             {
@@ -1925,9 +1753,7 @@ namespace Oxide.Plugins
                         if (IsRealSteamId(player.userID)) targetId = player.UserIDString;
                     }
                     else if (world != null)
-                    {
                         data["where"] = "ground";
-                    }
                     else
                     {
                         var box = CreateBox(ent, ent.net != null ? ent.net.ID.Value : 0);
@@ -1951,9 +1777,9 @@ namespace Oxide.Plugins
 
         // building
 
-        private void OnEntityBuilt(Planner planner, GameObject go)
+        void OnEntityBuilt(Planner planner, GameObject go)
         {
-            if (!_config.Categories.Entity || planner == null || go == null) return;
+            if (!config.Categories.Entity || planner == null || go == null) return;
             var owner = planner.GetOwnerPlayer();
             if (owner == null) return;
             var data = new Dictionary<string, object>
@@ -1976,10 +1802,9 @@ namespace Oxide.Plugins
             EnqueueEvent("entity_built", "entity", owner.UserIDString, owner.displayName, null, data);
         }
 
-        // twig, wood, stone, metal, hqm. post hook, block.grade is already the new one
-        private void OnStructureUpgraded(BuildingBlock block, BasePlayer player)
+        void OnStructureUpgraded(BuildingBlock block, BasePlayer player)
         {
-            if (!_config.Categories.Entity || block == null || player == null) return;
+            if (!config.Categories.Entity || block == null || player == null) return;
             EnqueueEvent("entity_upgraded", "entity", player.UserIDString, player.displayName,
                 block.OwnerID != 0 ? block.OwnerID.ToString() : null,
                 new Dictionary<string, object>
@@ -1992,10 +1817,9 @@ namespace Oxide.Plugins
                 });
         }
 
-        // hammer demolish (the first minutes after placing, or the admin one)
-        private void OnStructureDemolish(DecayEntity entity, BasePlayer player, bool immediate)
+        void OnStructureDemolish(DecayEntity entity, BasePlayer player, bool immediate)
         {
-            if (!_config.Categories.Entity || entity == null || player == null) return;
+            if (!config.Categories.Entity || entity == null || player == null) return;
             var data = new Dictionary<string, object>
             {
                 { "prefab", entity.PrefabName ?? "" },
@@ -2008,51 +1832,47 @@ namespace Oxide.Plugins
             EnqueueEvent("entity_demolished", "entity", player.UserIDString, player.displayName,
                 entity.OwnerID != 0 ? entity.OwnerID.ToString() : null, data);
         }
-
         #endregion
 
         #region Item origin (PRO)
+        // origin list from dashboard (PRO)
+        readonly HashSet<int> OriginIds = new HashSet<int>();
+        string originKey = "";
+        bool originHooksOn;
 
-        // the dashboard sends the shortnames to follow, looked up once per change.
-        // empty list: stacks behave as before and the hooks below are off
-        private readonly HashSet<int> _originIds = new HashSet<int>();
-        private string _originKey = "";
-        private bool _originHooksOn;
-
-        private void SetOriginItems(List<string> shortnames)
+        void SetOriginItems(List<string> shortnames)
         {
             string key = shortnames == null ? "" : string.Join(",", shortnames);
-            if (key == _originKey) return;
-            _originKey = key;
-            _originIds.Clear();
+            if (key == originKey) return;
+            originKey = key;
+            OriginIds.Clear();
             if (shortnames != null)
             {
                 foreach (var sn in shortnames)
                 {
                     var def = string.IsNullOrEmpty(sn) ? null : ItemManager.FindItemDefinition(sn);
-                    if (def != null) _originIds.Add(def.itemid);
+                    if (def != null) OriginIds.Add(def.itemid);
                 }
             }
-            bool on = _originIds.Count > 0;
-            if (on != _originHooksOn)
+            bool on = OriginIds.Count > 0;
+            if (on != originHooksOn)
             {
-                _originHooksOn = on;
+                originHooksOn = on;
                 SetHooks(OriginHooks, on);
-                Puts(on ? $"Item origin on ({_originIds.Count} item types)" : "Item origin off");
+                Puts(on ? $"Item origin on ({OriginIds.Count} item types)" : "Item origin off");
             }
-            if (!on) _pendingSplit = null;
+            if (!on) pendingSplit = null;
         }
 
-        private bool IsOriginItem(Item item)
+        bool IsOriginItem(Item item)
         {
-            return _originIds.Count > 0 && item != null && item.info != null && item.blueprintTarget == 0
-                   && _originIds.Contains(item.info.itemid);
+            return OriginIds.Count > 0 && item != null && item.info != null && item.blueprintTarget == 0
+                   && OriginIds.Contains(item.info.itemid);
         }
 
-        // single items keep their id anyway, stacks only when they are on the list
-        private bool IsTracked(Item item) => IsSingle(item) || IsOriginItem(item);
+        bool IsTracked(Item item) => IsSingle(item) || IsOriginItem(item);
 
-        private static void NoteStack(Dictionary<string, Dictionary<ulong, int>> map, string key, ulong uid, int amount)
+        static void NoteStack(Dictionary<string, Dictionary<ulong, int>> map, string key, ulong uid, int amount)
         {
             if (key == null) return;
             Dictionary<ulong, int> ids;
@@ -2060,7 +1880,7 @@ namespace Oxide.Plugins
             ids[uid] = amount;
         }
 
-        private static Dictionary<ulong, int> TakeStack(Dictionary<string, Dictionary<ulong, int>> map, string key)
+        static Dictionary<ulong, int> TakeStack(Dictionary<string, Dictionary<ulong, int>> map, string key)
         {
             Dictionary<ulong, int> ids;
             if (!map.TryGetValue(key, out ids)) return null;
@@ -2068,9 +1888,7 @@ namespace Oxide.Plugins
             return ids;
         }
 
-        // ids that went the way of the count. an id that left and came back in
-        // the same tick only changed its slot
-        private static List<ulong> StackUids(Dictionary<ulong, int> ids, Dictionary<ulong, int> other)
+        static List<ulong> StackUids(Dictionary<ulong, int> ids, Dictionary<ulong, int> other)
         {
             if (ids == null) return null;
             List<ulong> list = null;
@@ -2083,7 +1901,7 @@ namespace Oxide.Plugins
             return list;
         }
 
-        private void EmitLink(string kind, ulong from, ulong to, string key, int amount, ulong actor)
+        void EmitLink(string kind, ulong from, ulong to, string key, int amount, ulong actor)
         {
             var data = new Dictionary<string, object>
             {
@@ -2097,7 +1915,7 @@ namespace Oxide.Plugins
             EnqueueEvent("item_link", "loot", id, id != null ? ResolveName(actor) : null, null, data);
         }
 
-        private class PendingSplit
+        class PendingSplit
         {
             public ulong From;
             public int ItemId;
@@ -2107,17 +1925,15 @@ namespace Oxide.Plugins
             public ItemContainer Source;
         }
 
-        private PendingSplit _pendingSplit;
-        private Action _clearSplit;
+        PendingSplit pendingSplit;
+        Action clearSplit;
 
-        // runs before rust makes the new stack, so its id is not known yet. the
-        // new stack lands in a container or on the ground in the same call, and
-        // TrackItemMove or OnItemDropped picks it up there
-        private object OnItemSplit(Item item, int amount)
+        // pre hook, new stack is picked up by TrackItemMove / OnItemDropped
+        object OnItemSplit(Item item, int amount)
         {
             if (amount <= 0 || !IsOriginItem(item)) return null;
             var owner = item.GetOwnerPlayer();
-            _pendingSplit = new PendingSplit
+            pendingSplit = new PendingSplit
             {
                 From = item.uid.Value,
                 ItemId = item.info.itemid,
@@ -2127,32 +1943,28 @@ namespace Oxide.Plugins
                 Source = item.parent
             };
             SetItemAddHook(true);
-            if (_clearSplit == null) _clearSplit = () => _pendingSplit = null;
-            NextTick(_clearSplit);
+            if (clearSplit == null) clearSplit = () => pendingSplit = null;
+            NextTick(clearSplit);
             return null;
         }
 
-        private void MatchSplit(Item item, ItemContainer container)
+        void MatchSplit(Item item, ItemContainer container)
         {
-            var split = _pendingSplit;
+            var split = pendingSplit;
             if (item.info == null || item.info.itemid != split.ItemId || item.amount != split.Amount || item.uid.Value == split.From) return;
-            _pendingSplit = null;
+            pendingSplit = null;
 
             ulong actor = split.Player;
             if (actor == 0 && container != null && container.playerOwner != null) actor = container.playerOwner.userID;
             EmitLink("split", split.From, item.uid.Value, split.Key, split.Amount, actor);
 
-            // taken out of a box: the box only sees its count drop, the new
-            // stack is what left it
             TrackedBox from, to = null;
-            if (split.Source == null || !_boxByContainer.TryGetValue(split.Source.uid.Value, out from) || from.Machine) return;
-            if (container != null) _boxByContainer.TryGetValue(container.uid.Value, out to);
+            if (split.Source == null || !BoxByContainer.TryGetValue(split.Source.uid.Value, out from) || from.Machine) return;
+            if (container != null) BoxByContainer.TryGetValue(container.uid.Value, out to);
             if (to != from) NoteStack(from.StackOut, split.Key, item.uid.Value, item.amount);
         }
 
-        // after rust put (part of) source onto destination. the variant
-        // without an amount moved the whole source
-        private void OnItemStacked(Item destination, Item source, ItemContainer container, int amount = 0)
+        void OnItemStacked(Item destination, Item source, ItemContainer container, int amount = 0)
         {
             if (destination == null || source == null || !IsOriginItem(destination)) return;
             if (amount <= 0) amount = source.amount;
@@ -2163,18 +1975,17 @@ namespace Oxide.Plugins
             var p = (container != null ? container.playerOwner : null) ?? (sourceParent != null ? sourceParent.playerOwner : null);
             TrackedBox box;
             if (p != null) actor = p.userID;
-            else if (container != null && _boxByContainer.TryGetValue(container.uid.Value, out box) && box.Looters.Count == 1)
+            else if (container != null && BoxByContainer.TryGetValue(container.uid.Value, out box) && box.Looters.Count == 1)
                 foreach (var k in box.Looters.Keys) actor = k;
             EmitLink("merge", source.uid.Value, destination.uid.Value, key, amount, actor);
 
-            if (container != null && sourceParent != container && _boxByContainer.TryGetValue(container.uid.Value, out box) && !box.Machine)
+            if (container != null && sourceParent != container && BoxByContainer.TryGetValue(container.uid.Value, out box) && !box.Machine)
                 NoteStack(box.StackIn, key, source.uid.Value, amount);
-            if (sourceParent != null && sourceParent != container && _boxByContainer.TryGetValue(sourceParent.uid.Value, out box) && !box.Machine)
+            if (sourceParent != null && sourceParent != container && BoxByContainer.TryGetValue(sourceParent.uid.Value, out box) && !box.Machine)
                 NoteStack(box.StackOut, key, source.uid.Value, amount);
         }
 
-        // where a stack or a weapon starts: crafted by a player
-        private void OnItemCraftFinished(ItemCraftTask task, Item item, ItemCrafter crafter)
+        void OnItemCraftFinished(ItemCraftTask task, Item item, ItemCrafter crafter)
         {
             if (item == null || item.info == null) return;
             if (!IsOriginItem(item) && !(IsSingle(item) && item.info.category == ItemCategory.Weapon)) return;
@@ -2183,9 +1994,9 @@ namespace Oxide.Plugins
             EmitLink("craft", 0, item.uid.Value, ItemKey(item), item.amount, player.userID);
         }
 
-        // inventory view: one player as he is right now, online or asleep
+        // inventory view
 
-        private void InspectPlayer(PendingCommand cmd)
+        void InspectPlayer(PendingCommand cmd)
         {
             var data = new Dictionary<string, object>
             {
@@ -2214,7 +2025,6 @@ namespace Oxide.Plugins
                 data["main"] = SlotsOf(p.inventory.containerMain);
                 data["wear"] = SlotsOf(p.inventory.containerWear);
 
-                // a backpack keeps its contents inside the worn item
                 var worn = p.inventory.containerWear != null ? p.inventory.containerWear.itemList : null;
                 if (worn != null)
                 {
@@ -2230,10 +2040,8 @@ namespace Oxide.Plugins
             EnqueueEvent("player_snapshot", "loot", null, null, cmd.Target, data);
         }
 
-        // give from the dashboard: target_username carries the shortname,
-        // duration_seconds the amount. no chat line, only the pickup notice the
-        // player also gets for loot. the result goes back as item_given
-        private CmdResult GiveItemTo(PendingCommand cmd)
+        // give: target_username = shortname, duration_seconds = amount
+        CmdResult GiveItemTo(PendingCommand cmd)
         {
             int want = (int)Math.Min(Math.Max(cmd.Duration, 0L), 1000000L);
             var def = string.IsNullOrEmpty(cmd.TargetName) ? null : ItemManager.FindItemDefinition(cmd.TargetName);
@@ -2266,7 +2074,6 @@ namespace Oxide.Plugins
                     if (item == null) { reason = "failed"; break; }
                     if (!p.inventory.GiveItem(item))
                     {
-                        // part of it may have gone onto stacks he already had
                         int left = item.amount;
                         item.Remove();
                         given += Math.Max(0, n - left);
@@ -2285,12 +2092,9 @@ namespace Oxide.Plugins
             return given > 0 ? CmdResult.Done : CmdResult.Failed;
         }
 
-        private static bool IsBackpack(Item item)
-        {
-            return item != null && item.info != null && item.info.shortname.Contains("backpack");
-        }
+        static bool IsBackpack(Item item) => item != null && item.info != null && item.info.shortname.Contains("backpack");
 
-        private Dictionary<string, object> SlotsOf(ItemContainer container)
+        Dictionary<string, object> SlotsOf(ItemContainer container)
         {
             var slots = new List<Dictionary<string, object>>();
             var result = new Dictionary<string, object>
@@ -2322,7 +2126,6 @@ namespace Oxide.Plugins
                     if (gun.primaryMagazine.ammoType != null) slot["ammo_type"] = gun.primaryMagazine.ammoType.shortname;
                 }
 
-                // attachments, armour inserts, water in a bottle ...
                 if (!IsBackpack(item) && item.contents != null && item.contents.itemList != null && item.contents.itemList.Count > 0)
                 {
                     var mods = new List<string>();
@@ -2337,29 +2140,23 @@ namespace Oxide.Plugins
             }
             return result;
         }
-
         #endregion
 
         #region Access + trust
+        // trust marks, memory only
 
-        // who may legitimately touch a base. a raider who gets in, auths on the
-        // cupboard or is pulled into the owner's team would otherwise show up as
-        // "authed" / "team" in the loot log. so we remember when a building was
-        // raided (foreign explosive or fire damage, foreign kills on parts) and
-        // when someone authed or joined a team. memory only, gone on reload.
+        const double RaidActiveMinutes = 30; // no hit for this long = over
+        const double RaidMemoryHours = 6;
+        const double TrustSlackSeconds = 120; // auth just before the raid
 
-        private const double RaidActiveMinutes = 30;   // no hit for this long = raid over
-        private const double RaidMemoryHours = 6;      // how long a finished raid still matters
-        private const double TrustSlackSeconds = 120;  // an auth right before the first hit counts too
-
-        private class BuildingRaidState
+        class BuildingRaidState
         {
             public DateTime First;
             public DateTime Last;
             public readonly HashSet<ulong> Attackers = new HashSet<ulong>();
         }
 
-        private class TrustMark
+        class TrustMark
         {
             public DateTime At;
             public bool DuringRaid;
@@ -2367,17 +2164,17 @@ namespace Oxide.Plugins
             public ulong TeamId;
         }
 
-        private readonly Dictionary<ulong, BuildingRaidState> _buildingRaids = new Dictionary<ulong, BuildingRaidState>();
-        private readonly Dictionary<PairKey, TrustMark> _tcAuth = new Dictionary<PairKey, TrustMark>();   // cupboard + player
-        private readonly Dictionary<ulong, TrustMark> _teamJoin = new Dictionary<ulong, TrustMark>();
-        private readonly Dictionary<PairKey, DateTime> _doorLogged = new Dictionary<PairKey, DateTime>(); // door + player, keeps door spam down
+        readonly Dictionary<ulong, BuildingRaidState> BuildingRaids = new Dictionary<ulong, BuildingRaidState>();
+        readonly Dictionary<PairKey, TrustMark> TcAuth = new Dictionary<PairKey, TrustMark>(); // cupboard + player
+        readonly Dictionary<ulong, TrustMark> TeamJoin = new Dictionary<ulong, TrustMark>();
+        readonly Dictionary<PairKey, DateTime> DoorLogged = new Dictionary<PairKey, DateTime>(); // door + player
 
-        private static readonly HashSet<string> RaidThrowables = new HashSet<string>
+        static readonly HashSet<string> RaidThrowables = new HashSet<string>
         {
             "explosive.timed", "explosive.satchel", "grenade.beancan", "grenade.f1", "grenade.molotov"
         };
 
-        private static ulong BuildingIdOf(BaseEntity e)
+        static ulong BuildingIdOf(BaseEntity e)
         {
             if (e == null) return 0;
             var de = e as DecayEntity;
@@ -2391,27 +2188,24 @@ namespace Oxide.Plugins
             return 0;
         }
 
-        private static ulong NetIdOf(BaseNetworkable e)
-        {
-            return e != null && e.net != null ? e.net.ID.Value : 0UL;
-        }
+        static ulong NetIdOf(BaseNetworkable e) => e != null && e.net != null ? e.net.ID.Value : 0UL;
 
-        private BuildingRaidState ActiveOrRecentRaid(ulong buildingId)
+        BuildingRaidState ActiveOrRecentRaid(ulong buildingId)
         {
             if (buildingId == 0) return null;
             BuildingRaidState s;
-            if (!_buildingRaids.TryGetValue(buildingId, out s)) return null;
+            if (!BuildingRaids.TryGetValue(buildingId, out s)) return null;
             if ((DateTime.UtcNow - s.Last).TotalHours > RaidMemoryHours) return null;
             return s;
         }
 
-        private bool IsUnderRaid(ulong buildingId)
+        bool IsUnderRaid(ulong buildingId)
         {
             var s = ActiveOrRecentRaid(buildingId);
             return s != null && (DateTime.UtcNow - s.Last).TotalMinutes <= RaidActiveMinutes;
         }
 
-        private void MarkBuildingRaided(BaseEntity target, BasePlayer attacker)
+        void MarkBuildingRaided(BaseEntity target, BasePlayer attacker)
         {
             if (attacker == null || attacker.IsNpc || !IsRealSteamId(attacker.userID)) return;
             ulong bid = BuildingIdOf(target);
@@ -2419,30 +2213,29 @@ namespace Oxide.Plugins
 
             var now = DateTime.UtcNow;
             BuildingRaidState s;
-            if (!_buildingRaids.TryGetValue(bid, out s) || (now - s.Last).TotalMinutes > RaidActiveMinutes)
+            if (!BuildingRaids.TryGetValue(bid, out s) || (now - s.Last).TotalMinutes > RaidActiveMinutes)
             {
-                if (_buildingRaids.Count > 2000) PruneTrust();
+                if (BuildingRaids.Count > 2000) PruneTrust();
                 s = new BuildingRaidState { First = now };
-                _buildingRaids[bid] = s;
+                BuildingRaids[bid] = s;
             }
             s.Last = now;
             s.Attackers.Add(attacker.userID);
         }
 
-        private void PruneTrust()
+        void PruneTrust()
         {
             var now = DateTime.UtcNow;
-            foreach (var k in _buildingRaids.Where(kv => (now - kv.Value.Last).TotalHours > RaidMemoryHours).Select(kv => kv.Key).ToList())
-                _buildingRaids.Remove(k);
-            foreach (var k in _tcAuth.Where(kv => (now - kv.Value.At).TotalHours > 48).Select(kv => kv.Key).ToList())
-                _tcAuth.Remove(k);
-            foreach (var k in _doorLogged.Where(kv => (now - kv.Value).TotalMinutes > 5).Select(kv => kv.Key).ToList())
-                _doorLogged.Remove(k);
+            foreach (var k in BuildingRaids.Where(kv => (now - kv.Value.Last).TotalHours > RaidMemoryHours).Select(kv => kv.Key).ToList())
+                BuildingRaids.Remove(k);
+            foreach (var k in TcAuth.Where(kv => (now - kv.Value.At).TotalHours > 48).Select(kv => kv.Key).ToList())
+                TcAuth.Remove(k);
+            foreach (var k in DoorLogged.Where(kv => (now - kv.Value).TotalMinutes > 5).Select(kv => kv.Key).ToList())
+                DoorLogged.Remove(k);
         }
 
-        // Relation() plus the raid check: team and authed only count when that
-        // trust existed before the raid on this building started
-        private string TrustRelation(BasePlayer player, ulong ownerId, BaseEntity entity, Dictionary<string, object> data)
+        // trust only counts from before the raid
+        string TrustRelation(BasePlayer player, ulong ownerId, BaseEntity entity, Dictionary<string, object> data)
         {
             Dictionary<string, object> trust;
             string rel = TrustRelation(player, ownerId, entity, out trust);
@@ -2450,7 +2243,7 @@ namespace Oxide.Plugins
             return rel;
         }
 
-        private string TrustRelation(BasePlayer player, ulong ownerId, BaseEntity entity, out Dictionary<string, object> trust)
+        string TrustRelation(BasePlayer player, ulong ownerId, BaseEntity entity, out Dictionary<string, object> trust)
         {
             trust = null;
             string rel = Relation(player, ownerId, entity);
@@ -2467,11 +2260,11 @@ namespace Oxide.Plugins
                 {
                     BuildingPrivlidge priv = null;
                     try { priv = entity != null ? entity.GetBuildingPrivilege() : null; } catch { }
-                    if (priv != null) _tcAuth.TryGetValue(new PairKey(NetIdOf(priv), player.userID), out mark);
+                    if (priv != null) TcAuth.TryGetValue(new PairKey(NetIdOf(priv), player.userID), out mark);
                 }
                 else
                 {
-                    _teamJoin.TryGetValue(player.userID, out mark);
+                    TeamJoin.TryGetValue(player.userID, out mark);
                     if (mark != null && mark.TeamId != player.currentTeam) mark = null;
                 }
 
@@ -2501,7 +2294,7 @@ namespace Oxide.Plugins
             }
         }
 
-        private Dictionary<string, object> PrivData(BuildingPrivlidge priv)
+        Dictionary<string, object> PrivData(BuildingPrivlidge priv)
         {
             ulong owner = priv.OwnerID;
             return new Dictionary<string, object>
@@ -2514,9 +2307,9 @@ namespace Oxide.Plugins
             };
         }
 
-        private static string OwnerIdOrNull(BaseEntity e) => e.OwnerID != 0 ? e.OwnerID.ToString() : null;
+        static string OwnerIdOrNull(BaseEntity e) => e.OwnerID != 0 ? e.OwnerID.ToString() : null;
 
-        private void LogTcAuth(BuildingPrivlidge priv, ulong userId, BasePlayer by)
+        void LogTcAuth(BuildingPrivlidge priv, ulong userId, BasePlayer by)
         {
             if (priv == null || priv.IsDestroyed || !priv.IsAuthed(userId)) return;
             ulong bid = priv.buildingID;
@@ -2527,10 +2320,10 @@ namespace Oxide.Plugins
                 DuringRaid = IsUnderRaid(bid),
                 Raider = raid != null && raid.Attackers.Contains(userId)
             };
-            if (_tcAuth.Count > 5000) PruneTrust();
-            _tcAuth[new PairKey(NetIdOf(priv), userId)] = mark;
+            if (TcAuth.Count > 5000) PruneTrust();
+            TcAuth[new PairKey(NetIdOf(priv), userId)] = mark;
 
-            if (!_config.Categories.Entity) return;
+            if (!config.Categories.Entity) return;
             var data = PrivData(priv);
             data["during_raid"] = mark.DuringRaid;
             if (mark.Raider) data["raider"] = true;
@@ -2543,40 +2336,39 @@ namespace Oxide.Plugins
             EnqueueEvent("tc_authorized", "entity", userId.ToString(), ResolveName(userId), OwnerIdOrNull(priv), data);
         }
 
-        // pre hooks: check on the next tick whether the auth actually happened
-        private void OnCupboardAuthorize(BuildingPrivlidge priv, BasePlayer player)
+        // check on next tick
+        void OnCupboardAuthorize(BuildingPrivlidge priv, BasePlayer player)
         {
             if (priv == null || player == null) return;
             ulong uid = player.userID;
             NextTick(() => LogTcAuth(priv, uid, player));
         }
 
-        // somebody authorizes another player (cupboard "assign")
-        private void OnCupboardAssign(BuildingPrivlidge priv, ulong targetId, BasePlayer by)
+        void OnCupboardAssign(BuildingPrivlidge priv, ulong targetId, BasePlayer by)
         {
             if (priv == null || targetId == 0) return;
             NextTick(() => LogTcAuth(priv, targetId, by));
         }
 
-        private void OnCupboardDeauthorize(BuildingPrivlidge priv, BasePlayer player)
+        void OnCupboardDeauthorize(BuildingPrivlidge priv, BasePlayer player)
         {
-            if (!_config.Categories.Entity || priv == null || player == null) return;
-            _tcAuth.Remove(new PairKey(NetIdOf(priv), player.userID));
+            if (!config.Categories.Entity || priv == null || player == null) return;
+            TcAuth.Remove(new PairKey(NetIdOf(priv), player.userID));
             EnqueueEvent("tc_deauthorized", "entity", player.UserIDString, player.displayName, OwnerIdOrNull(priv), PrivData(priv));
         }
 
-        private void OnCupboardClearList(BuildingPrivlidge priv, BasePlayer player)
+        void OnCupboardClearList(BuildingPrivlidge priv, BasePlayer player)
         {
-            if (!_config.Categories.Entity || priv == null || player == null) return;
+            if (!config.Categories.Entity || priv == null || player == null) return;
             ulong tcId = NetIdOf(priv);
-            foreach (var k in _tcAuth.Keys.Where(k => k.A == tcId).ToList())
-                _tcAuth.Remove(k);
+            foreach (var k in TcAuth.Keys.Where(k => k.A == tcId).ToList())
+                TcAuth.Remove(k);
             var data = PrivData(priv);
             data["during_raid"] = IsUnderRaid(priv.buildingID);
             EnqueueEvent("tc_cleared", "entity", player.UserIDString, player.displayName, OwnerIdOrNull(priv), data);
         }
 
-        private Dictionary<string, object> TeamData(RelationshipManager.PlayerTeam team)
+        Dictionary<string, object> TeamData(RelationshipManager.PlayerTeam team)
         {
             var members = new List<string>();
             if (team.members != null)
@@ -2590,35 +2382,34 @@ namespace Oxide.Plugins
             };
         }
 
-        private static string LeaderOrNull(RelationshipManager.PlayerTeam team) => team.teamLeader != 0 ? team.teamLeader.ToString() : null;
+        static string LeaderOrNull(RelationshipManager.PlayerTeam team) => team.teamLeader != 0 ? team.teamLeader.ToString() : null;
 
-        private void OnTeamAcceptInvite(RelationshipManager.PlayerTeam team, BasePlayer player)
+        void OnTeamAcceptInvite(RelationshipManager.PlayerTeam team, BasePlayer player)
         {
             if (team == null || player == null) return;
             ulong teamId = team.teamID;
             NextTick(() =>
             {
                 if (player == null || player.currentTeam != teamId) return;
-                // checked per base at loot time, see TrustRelation
-                _teamJoin[player.userID] = new TrustMark { At = DateTime.UtcNow, TeamId = teamId };
-                if (!_config.Categories.Entity) return;
+                TeamJoin[player.userID] = new TrustMark { At = DateTime.UtcNow, TeamId = teamId };
+                if (!config.Categories.Entity) return;
                 EnqueueEvent("team_joined", "entity", player.UserIDString, player.displayName, LeaderOrNull(team), TeamData(team));
             });
         }
 
-        private void OnTeamLeave(RelationshipManager.PlayerTeam team, BasePlayer player)
+        void OnTeamLeave(RelationshipManager.PlayerTeam team, BasePlayer player)
         {
             if (team == null || player == null) return;
-            _teamJoin.Remove(player.userID);
-            if (!_config.Categories.Entity) return;
+            TeamJoin.Remove(player.userID);
+            if (!config.Categories.Entity) return;
             EnqueueEvent("team_left", "entity", player.UserIDString, player.displayName, LeaderOrNull(team), TeamData(team));
         }
 
-        private void OnTeamKick(RelationshipManager.PlayerTeam team, BasePlayer player, ulong target)
+        void OnTeamKick(RelationshipManager.PlayerTeam team, BasePlayer player, ulong target)
         {
             if (team == null || target == 0) return;
-            _teamJoin.Remove(target);
-            if (!_config.Categories.Entity) return;
+            TeamJoin.Remove(target);
+            if (!config.Categories.Entity) return;
             var data = TeamData(team);
             if (player != null)
             {
@@ -2628,8 +2419,7 @@ namespace Oxide.Plugins
             EnqueueEvent("team_kicked", "entity", target.ToString(), ResolveName(target), LeaderOrNull(team), data);
         }
 
-        // what a lock or door sits on, and whose it is
-        private static ulong LockOwner(BaseEntity lockOrDoor, out BaseEntity host)
+        static ulong LockOwner(BaseEntity lockOrDoor, out BaseEntity host)
         {
             host = lockOrDoor?.GetParentEntity() ?? lockOrDoor;
             ulong owner = host != null && host.OwnerID != 0 ? host.OwnerID : (lockOrDoor != null ? lockOrDoor.OwnerID : 0UL);
@@ -2645,7 +2435,7 @@ namespace Oxide.Plugins
             return owner;
         }
 
-        private Dictionary<string, object> LockData(BaseEntity lockOrDoor, BaseEntity host, ulong owner)
+        Dictionary<string, object> LockData(BaseEntity lockOrDoor, BaseEntity host, ulong owner)
         {
             return new Dictionary<string, object>
             {
@@ -2657,8 +2447,7 @@ namespace Oxide.Plugins
             };
         }
 
-        // shared by code entered / code changed
-        private void LogCodeLock(string type, CodeLock codeLock, BasePlayer player, Action<Dictionary<string, object>> extra)
+        void LogCodeLock(string type, CodeLock codeLock, BasePlayer player, Action<Dictionary<string, object>> extra)
         {
             BaseEntity host;
             ulong owner = LockOwner(codeLock, out host);
@@ -2670,10 +2459,10 @@ namespace Oxide.Plugins
             EnqueueEvent(type, "entity", player.UserIDString, player.displayName, owner != 0 ? owner.ToString() : null, data);
         }
 
-        // pre hook, runs before the code is checked. the code itself is never logged
-        private void OnCodeEntered(CodeLock codeLock, BasePlayer player, string code)
+        // code is never logged
+        void OnCodeEntered(CodeLock codeLock, BasePlayer player, string code)
         {
-            if (!_config.Categories.Entity || codeLock == null || player == null) return;
+            if (!config.Categories.Entity || codeLock == null || player == null) return;
             bool ok = !string.IsNullOrEmpty(code) && code == codeLock.code;
             bool guest = !ok && !string.IsNullOrEmpty(code) && code == codeLock.guestCode;
             LogCodeLock("codelock_entered", codeLock, player, data =>
@@ -2683,17 +2472,16 @@ namespace Oxide.Plugins
             });
         }
 
-        private void OnCodeChanged(BasePlayer player, CodeLock codeLock, string newCode, bool isGuestCode)
+        void OnCodeChanged(BasePlayer player, CodeLock codeLock, string newCode, bool isGuestCode)
         {
-            if (!_config.Categories.Entity || codeLock == null || player == null) return;
+            if (!config.Categories.Entity || codeLock == null || player == null) return;
             LogCodeLock("codelock_changed", codeLock, player, data => data["guest"] = isGuestCode);
         }
 
-        // only foreign opens, owners open their doors all day. so the owner
-        // check comes first, before anything is looked up or allocated
-        private void OnDoorOpened(Door door, BasePlayer player)
+        // foreign opens only
+        void OnDoorOpened(Door door, BasePlayer player)
         {
-            if (!_config.Categories.Entity || door == null || player == null || player.IsNpc) return;
+            if (!config.Categories.Entity || door == null || player == null || player.IsNpc) return;
             BaseEntity host;
             ulong owner = LockOwner(door, out host);
             if (!IsRealSteamId(owner) || owner == player.userID) return;
@@ -2703,9 +2491,9 @@ namespace Oxide.Plugins
 
             var key = new PairKey(NetIdOf(door), player.userID);
             DateTime last;
-            if (_doorLogged.TryGetValue(key, out last) && (DateTime.UtcNow - last).TotalSeconds < 60) return;
-            if (_doorLogged.Count > 3000) PruneTrust();
-            _doorLogged[key] = DateTime.UtcNow;
+            if (DoorLogged.TryGetValue(key, out last) && (DateTime.UtcNow - last).TotalSeconds < 60) return;
+            if (DoorLogged.Count > 3000) PruneTrust();
+            DoorLogged[key] = DateTime.UtcNow;
 
             var data = LockData(door, host, owner);
             if (trust != null) data["trust"] = trust;
@@ -2718,16 +2506,15 @@ namespace Oxide.Plugins
             EnqueueEvent("door_opened", "entity", player.UserIDString, player.displayName, owner.ToString(), data);
         }
 
-        private void LogExplosive(BasePlayer player, string item, string how, Vector3 pos, Item from = null)
+        void LogExplosive(BasePlayer player, string item, string how, Vector3 pos, Item from = null)
         {
-            if (!_config.Categories.Raid || player == null || player.IsNpc || string.IsNullOrEmpty(item)) return;
+            if (!config.Categories.Raid || player == null || player.IsNpc || string.IsNullOrEmpty(item)) return;
             var data = new Dictionary<string, object>
             {
                 { "item", item },
                 { "how", how },
                 { "position", Pos(pos) }
             };
-            // the stack in his hand, so the origin of the charge can be followed
             if (from != null && IsOriginItem(from))
             {
                 data["uids"] = new List<string> { from.uid.Value.ToString() };
@@ -2736,11 +2523,11 @@ namespace Oxide.Plugins
             EnqueueEvent("explosive_used", "raid", player.UserIDString, player.displayName, null, data);
         }
 
-        private void OnExplosiveThrown(BasePlayer player, BaseEntity entity, ThrownWeapon item) => LogThrowable(player, entity, item, "thrown");
+        void OnExplosiveThrown(BasePlayer player, BaseEntity entity, ThrownWeapon item) => LogThrowable(player, entity, item, "thrown");
 
-        private void OnExplosiveDropped(BasePlayer player, BaseEntity entity, ThrownWeapon item) => LogThrowable(player, entity, item, "placed");
+        void OnExplosiveDropped(BasePlayer player, BaseEntity entity, ThrownWeapon item) => LogThrowable(player, entity, item, "placed");
 
-        private void LogThrowable(BasePlayer player, BaseEntity entity, ThrownWeapon item, string how)
+        void LogThrowable(BasePlayer player, BaseEntity entity, ThrownWeapon item, string how)
         {
             var held = item?.GetItem();
             string sn = held?.info?.shortname;
@@ -2748,7 +2535,7 @@ namespace Oxide.Plugins
                 LogExplosive(player, sn, how, entity != null ? entity.transform.position : player.transform.position, held);
         }
 
-        private void OnRocketLaunched(BasePlayer player, BaseEntity entity)
+        void OnRocketLaunched(BasePlayer player, BaseEntity entity)
         {
             if (player == null || entity == null) return;
             string sn;
@@ -2762,8 +2549,8 @@ namespace Oxide.Plugins
             LogExplosive(player, sn, "rocket", player.transform.position);
         }
 
-        // player_death without a player attacker: what got him
-        private void AddDeathCause(BasePlayer victim, HitInfo info, Dictionary<string, object> data)
+        // death without player attacker
+        void AddDeathCause(BasePlayer victim, HitInfo info, Dictionary<string, object> data)
         {
             Rust.DamageType type = victim.lastDamage;
             if (info?.damageTypes != null)
@@ -2784,7 +2571,7 @@ namespace Oxide.Plugins
                 }
             }
 
-            // bled out after being downed: who downed him
+            // bled out
             var last = victim.lastAttacker as BasePlayer;
             if (last != null && last != victim && !last.IsNpc && IsRealSteamId(last.userID))
             {
@@ -2792,27 +2579,20 @@ namespace Oxide.Plugins
                 data["last_attacker_name"] = last.displayName ?? "";
             }
         }
-
         #endregion
 
         #region Anticheat (PRO)
+        // Anticheat - antihack violations + shot stats, 30s buckets
+        // only while backend says anticheat: true
 
-        // only what the server itself can see of a cheater: rust's antihack
-        // violations (fly, speed, noclip ...) plus shooting statistics (head shot
-        // share, long range hits, hits through cover, fire rate above the
-        // weapon's limit). collected per player in 30 s buckets and sent as
-        // ac_violation / ac_stats, the dashboard turns that into a trust score.
-        // runs only while the backend says anticheat: true on the command poll,
-        // i.e. PRO servers with a backend that knows the category
+        const float AcLongRange = 150f; // m
+        const float AcWallCheckMax = 100f; // m, bullet drop after that
+        const int AcRapidWindow = 10; // shots per fire rate sample
 
-        private const float AcLongRange = 150f;    // m, counts as a long range hit
-        private const float AcWallCheckMax = 100f; // m, beyond that bullet drop makes the line test unreliable
-        private const int AcRapidWindow = 10;      // shots per fire rate sample
+        bool acOn;
+        Timer acTimer;
 
-        private bool _acEnabled;
-        private Timer _acTimer;
-
-        private class AcViolation
+        class AcViolation
         {
             public int Count;
             public float Sum;
@@ -2820,14 +2600,14 @@ namespace Oxide.Plugins
             public Vector3 Position;
         }
 
-        private class AcWeapon
+        class AcWeapon
         {
             public int Shots;
             public int Hits;
             public int Headshots;
         }
 
-        private class AcStats
+        class AcStats
         {
             public string Name;
             public int Shots;
@@ -2853,8 +2633,7 @@ namespace Oxide.Plugins
             }
         }
 
-        // the last AcRapidWindow trigger pulls of one weapon, as a ring
-        private class ShotTimes
+        class ShotTimes
         {
             public ulong Player;
             public readonly float[] Times = new float[AcRapidWindow];
@@ -2862,64 +2641,58 @@ namespace Oxide.Plugins
             public int Count;
         }
 
-        private readonly Dictionary<ulong, AcStats> _acStats = new Dictionary<ulong, AcStats>();
-        private readonly Dictionary<ulong, ShotTimes> _acShotTimes = new Dictionary<ulong, ShotTimes>(); // weapon item uid
+        readonly Dictionary<ulong, AcStats> AcData = new Dictionary<ulong, AcStats>();
+        readonly Dictionary<ulong, ShotTimes> ShotLog = new Dictionary<ulong, ShotTimes>(); // weapon item uid
 
-        // AntiHackType as "flyhack" etc., built once per value
-        private static readonly string[] ViolationNames = new string[64];
+        static readonly string[] ViolationNames = new string[64];
 
-        private static string ViolationName(AntiHackType type)
+        static string ViolationName(AntiHackType type)
         {
             int i = (int)type;
             if (i < 0 || i >= ViolationNames.Length) return type.ToString().ToLowerInvariant();
             return ViolationNames[i] ?? (ViolationNames[i] = type.ToString().ToLowerInvariant());
         }
 
-        private int _acWallMask = -1;
-        private int AcWallMask => _acWallMask != -1 ? _acWallMask : (_acWallMask = LayerMask.GetMask("Construction", "Terrain", "World"));
+        int wallMask = -1;
+        int AcWallMask => wallMask != -1 ? wallMask : (wallMask = LayerMask.GetMask("Construction", "Terrain", "World"));
 
-        private void SetAnticheat(bool enabled)
+        void SetAnticheat(bool enabled)
         {
-            if (enabled == _acEnabled) return;
-            _acEnabled = enabled;
-            // OnWeaponFired / OnPlayerAttack run on every shot and hit
+            if (enabled == acOn) return;
+            acOn = enabled;
             SetHooks(AnticheatHooks, enabled);
-            _acTimer?.Destroy();
-            _acTimer = null;
+            acTimer?.Destroy();
+            acTimer = null;
             if (enabled)
             {
-                _acTimer = Every(30f, FlushAnticheat);
+                acTimer = Every(30f, FlushAnticheat);
                 Puts("Anticheat data collection on");
             }
             else
             {
-                _acStats.Clear();
-                _acShotTimes.Clear();
+                AcData.Clear();
+                ShotLog.Clear();
                 Puts("Anticheat data collection off");
             }
         }
 
-        private AcStats AcFor(BasePlayer player)
+        AcStats AcFor(BasePlayer player)
         {
             AcStats s;
-            if (!_acStats.TryGetValue(player.userID, out s))
+            if (!AcData.TryGetValue(player.userID, out s))
             {
                 s = new AcStats();
-                _acStats[player.userID] = s;
+                AcData[player.userID] = s;
             }
             s.Name = player.displayName ?? "";
             return s;
         }
 
-        private static bool AcTrack(BasePlayer player)
-        {
-            return player != null && !player.IsNpc && IsRealSteamId(player.userID);
-        }
+        static bool AcTrack(BasePlayer player) => player != null && !player.IsNpc && IsRealSteamId(player.userID);
 
-        // rust's antihack found something (it may also kick on its own)
-        private void OnPlayerViolation(BasePlayer player, AntiHackType type, float amount)
+        void OnPlayerViolation(BasePlayer player, AntiHackType type, float amount)
         {
-            if (!_acEnabled || !AcTrack(player)) return;
+            if (!acOn || !AcTrack(player)) return;
             var s = AcFor(player);
             string key = ViolationName(type);
             AcViolation v;
@@ -2933,9 +2706,9 @@ namespace Oxide.Plugins
             if (amount > v.Max) v.Max = amount;
         }
 
-        private void OnWeaponFired(BaseProjectile projectile, BasePlayer player, ItemModProjectile mod, ProtoBuf.ProjectileShoot projectiles)
+        void OnWeaponFired(BaseProjectile projectile, BasePlayer player, ItemModProjectile mod, ProtoBuf.ProjectileShoot projectiles)
         {
-            if (!_acEnabled || projectile == null || !AcTrack(player)) return;
+            if (!acOn || projectile == null || !AcTrack(player)) return;
             var s = AcFor(player);
             int n = projectiles?.projectiles != null ? Math.Max(1, projectiles.projectiles.Count) : 1;
             s.Shots += n;
@@ -2943,21 +2716,19 @@ namespace Oxide.Plugins
             string sn = item?.info?.shortname ?? projectile.ShortPrefabName ?? "?";
             s.Weapon(sn).Shots += n;
 
-            // fire rate: 10 trigger pulls in less than 75 % of the weapon's
-            // minimum time. averaging over 10 shots ignores network bunching
+            // fire rate over 10 shots
             float delay = projectile.repeatDelay;
             if (item == null || delay < 0.05f) return;
             ulong pid = player.userID;
             ShotTimes q;
-            if (!_acShotTimes.TryGetValue(item.uid.Value, out q))
+            if (!ShotLog.TryGetValue(item.uid.Value, out q))
             {
-                if (_acShotTimes.Count > 2000) _acShotTimes.Clear();
+                if (ShotLog.Count > 2000) ShotLog.Clear();
                 q = new ShotTimes { Player = pid };
-                _acShotTimes[item.uid.Value] = q;
+                ShotLog[item.uid.Value] = q;
             }
             else if (q.Player != pid)
             {
-                // the weapon changed hands, start over
                 q.Player = pid;
                 q.Head = 0;
                 q.Count = 0;
@@ -2980,9 +2751,9 @@ namespace Oxide.Plugins
             }
         }
 
-        private void OnPlayerAttack(BasePlayer attacker, HitInfo info)
+        void OnPlayerAttack(BasePlayer attacker, HitInfo info)
         {
-            if (!_acEnabled || info == null || !AcTrack(attacker) || !info.IsProjectile()) return;
+            if (!acOn || info == null || !AcTrack(attacker) || !info.IsProjectile()) return;
             var target = info.HitEntity as BasePlayer;
             if (target == null || target == attacker) return;
 
@@ -3013,8 +2784,7 @@ namespace Oxide.Plugins
                 if (head) s.LongHeadshots++;
             }
 
-            // the straight line from the shooter's eyes to the hit is blocked by
-            // terrain, rock or a building: shot through cover
+            // shot through cover
             if (dist <= 2f || dist > AcWallCheckMax) return;
             Vector3 dir = (info.HitPositionWorld - from).normalized;
             RaycastHit hit;
@@ -3032,7 +2802,7 @@ namespace Oxide.Plugins
             });
         }
 
-        private static int AcPing(BasePlayer p)
+        static int AcPing(BasePlayer p)
         {
             try
             {
@@ -3042,28 +2812,26 @@ namespace Oxide.Plugins
             catch { return -1; }
         }
 
-        private void FlushAnticheat()
+        void FlushAnticheat()
         {
-            if (!_acEnabled || _acStats.Count == 0) return;
-            // cleared even when something throws, otherwise the next flush
-            // would send the same numbers again
+            if (!acOn || AcData.Count == 0) return;
+            // clear even on exception
             try
             {
-                foreach (var kv in _acStats) EmitAnticheat(kv.Key, kv.Value);
+                foreach (var kv in AcData) EmitAnticheat(kv.Key, kv.Value);
             }
             finally
             {
-                _acStats.Clear();
+                AcData.Clear();
             }
         }
 
-        private void EmitAnticheat(ulong steamId, AcStats s)
+        void EmitAnticheat(ulong steamId, AcStats s)
         {
             string sid = steamId.ToString();
             var online = BasePlayer.FindByID(steamId);
 
             foreach (var v in s.Violations)
-            {
                 EnqueueEvent("ac_violation", "anticheat", sid, s.Name, null, new Dictionary<string, object>
                 {
                     { "type", v.Key },
@@ -3073,7 +2841,6 @@ namespace Oxide.Plugins
                     { "position", Pos(v.Value.Position) },
                     { "ping", AcPing(online) }
                 });
-            }
 
             if (s.Shots == 0 && s.PvpHits == 0 && s.NpcHits == 0) return;
             var weapons = new Dictionary<string, object>();
@@ -3097,44 +2864,42 @@ namespace Oxide.Plugins
             if (s.WallSamples.Count > 0) data["wall_samples"] = new List<Dictionary<string, object>>(s.WallSamples);
             EnqueueEvent("ac_stats", "anticheat", sid, s.Name, null, data);
         }
-
         #endregion
 
         #region Farming
-
-        private class FarmBag
+        class FarmBag
         {
             public string Name;
             public readonly Dictionary<string, int> Items = new Dictionary<string, int>();
         }
 
-        private readonly Dictionary<ulong, FarmBag> _farming = new Dictionary<ulong, FarmBag>();
+        readonly Dictionary<ulong, FarmBag> FarmBags = new Dictionary<ulong, FarmBag>();
 
-        private void RecordFarming(BasePlayer player, string shortname, int amount)
+        void RecordFarming(BasePlayer player, string shortname, int amount)
         {
             if (player == null || string.IsNullOrEmpty(shortname) || amount <= 0) return;
             FarmBag bag;
-            if (!_farming.TryGetValue(player.userID, out bag))
+            if (!FarmBags.TryGetValue(player.userID, out bag))
             {
                 bag = new FarmBag { Name = player.displayName ?? "" };
-                _farming[player.userID] = bag;
+                FarmBags[player.userID] = bag;
             }
             int have;
             bag.Items.TryGetValue(shortname, out have);
             bag.Items[shortname] = have + amount;
         }
 
-        private void OnDispenserGather(ResourceDispenser dispenser, BaseEntity entity, Item item)
+        void OnDispenserGather(ResourceDispenser dispenser, BaseEntity entity, Item item)
         {
-            if (!_config.Categories.Farming || item?.info == null) return;
+            if (!config.Categories.Farming || item?.info == null) return;
             RecordFarming(entity as BasePlayer, item.info.shortname, item.amount);
         }
 
-        private void OnDispenserBonus(ResourceDispenser dispenser, BaseEntity entity, Item item) => OnDispenserGather(dispenser, entity, item);
+        void OnDispenserBonus(ResourceDispenser dispenser, BaseEntity entity, Item item) => OnDispenserGather(dispenser, entity, item);
 
-        private void OnCollectiblePickup(CollectibleEntity collectible, BasePlayer player)
+        void OnCollectiblePickup(CollectibleEntity collectible, BasePlayer player)
         {
-            if (!_config.Categories.Farming || collectible == null || player == null) return;
+            if (!config.Categories.Farming || collectible == null || player == null) return;
             foreach (var itemAmount in collectible.itemList)
             {
                 if (itemAmount.itemDef == null || itemAmount.amount <= 0) continue;
@@ -3142,18 +2907,18 @@ namespace Oxide.Plugins
             }
         }
 
-        private void OnGrowableGathered(GrowableEntity growable, Item item, BasePlayer player)
+        void OnGrowableGathered(GrowableEntity growable, Item item, BasePlayer player)
         {
-            if (!_config.Categories.Farming || item?.info == null || player == null) return;
+            if (!config.Categories.Farming || item?.info == null || player == null) return;
             RecordFarming(player, item.info.shortname, item.amount);
         }
 
-        private void FlushFarmingBuffer()
+        void FlushFarmingBuffer()
         {
-            if (_farming.Count == 0) return;
+            if (FarmBags.Count == 0) return;
             try
             {
-                foreach (var kv in _farming)
+                foreach (var kv in FarmBags)
                 {
                     var items = new List<Dictionary<string, object>>();
                     int total = 0;
@@ -3169,17 +2934,14 @@ namespace Oxide.Plugins
             }
             finally
             {
-                _farming.Clear();
+                FarmBags.Clear();
             }
         }
-
         #endregion
 
         #region Admin
-
-        // june 2026: arg.FullString became a StringView whose ToString() throws
-        // on an empty command line. fall back to joining Args
-        private static string SafeArgsString(ConsoleSystem.Arg arg)
+        // FullString throws on empty line since june 2026
+        static string SafeArgsString(ConsoleSystem.Arg arg)
         {
             if (arg == null) return "";
             try { return arg.FullString.ToString() ?? ""; }
@@ -3187,15 +2949,15 @@ namespace Oxide.Plugins
             return arg.Args != null && arg.Args.Length > 0 ? string.Join(" ", arg.Args) : "";
         }
 
-        private static string SafeCmdName(ConsoleSystem.Arg arg)
+        static string SafeCmdName(ConsoleSystem.Arg arg)
         {
             try { return arg?.cmd?.FullName ?? ""; }
             catch { return ""; }
         }
 
-        private void OnServerCommand(ConsoleSystem.Arg arg)
+        void OnServerCommand(ConsoleSystem.Arg arg)
         {
-            if (!_config.Categories.Admin || arg == null) return;
+            if (!config.Categories.Admin || arg == null) return;
             var player = arg.Connection?.player as BasePlayer;
             if (player == null || !IsStaff(player)) return;
             EnqueueEvent("admin_command", "admin", player.UserIDString, player.displayName, null,
@@ -3206,7 +2968,7 @@ namespace Oxide.Plugins
                 });
         }
 
-        private void OnPlayerReported(BasePlayer reporter, string targetName, string targetId, string subject, string message, string type)
+        void OnPlayerReported(BasePlayer reporter, string targetName, string targetId, string subject, string message, string type)
         {
             if (reporter == null) return;
             EnqueueEvent("player_reported", "admin", reporter.UserIDString, reporter.displayName, targetId,
@@ -3219,34 +2981,31 @@ namespace Oxide.Plugins
                 });
             Puts($"F7 report: {reporter.displayName} reported {targetName} ({targetId}), {type}: {subject}");
         }
-
         #endregion
 
         #region Screens: building blocks
+        const string CuiWarnBanner = "SA_WarnBanner";
+        const string CuiWarnOverlay = "SA_WarnOverlay";
+        const string CuiWarnCard = "SA_WarnCard";
+        const string CuiWarnAck = "SA_WarnAckBtn";
+        const string CuiWelcomeOverlay = "SA_WelcomeOverlay";
+        const string CuiWelcomeCard = "SA_WelcomeCard";
+        const string CuiWelcomeAck = "SA_WelcomeAckBtn";
+        const string CuiDiscordOverlay = "SA_DiscordOverlay";
+        const string CuiDiscordCard = "SA_DiscordCard";
 
-        private const string CuiWarnBanner = "SA_WarnBanner";
-        private const string CuiWarnOverlay = "SA_WarnOverlay";
-        private const string CuiWarnCard = "SA_WarnCard";
-        private const string CuiWarnAck = "SA_WarnAckBtn";
-        private const string CuiWelcomeOverlay = "SA_WelcomeOverlay";
-        private const string CuiWelcomeCard = "SA_WelcomeCard";
-        private const string CuiWelcomeAck = "SA_WelcomeAckBtn";
-        private const string CuiDiscordOverlay = "SA_DiscordOverlay";
-        private const string CuiDiscordCard = "SA_DiscordCard";
+        const string LogoUrl = "https://survivaladmins.aurexion.de/favicon-128.png";
 
-        // the client loads it itself. if that fails the wordmark next to it still shows
-        private const string LogoUrl = "https://survivaladmins.aurexion.de/favicon-128.png";
+        const string Amber = "0.95 0.55 0.05";
+        const string Blurple = "0.345 0.396 0.949";
+        const string FontBold = "robotocondensed-bold.ttf";
+        const string FontRegular = "robotocondensed-regular.ttf";
 
-        private const string Amber = "0.95 0.55 0.05";
-        private const string Blurple = "0.345 0.396 0.949";
-        private const string FontBold = "robotocondensed-bold.ttf";
-        private const string FontRegular = "robotocondensed-regular.ttf";
+        // frozen players
+        readonly Dictionary<ulong, Vector3> Frozen = new Dictionary<ulong, Vector3>();
+        readonly List<ulong> frozenWork = new List<ulong>();
 
-        // frozen players (hard warn, welcome, discord gate) and where they stand
-        private readonly Dictionary<ulong, Vector3> _frozenPositions = new Dictionary<ulong, Vector3>();
-        private readonly List<ulong> _frozenWork = new List<ulong>();
-
-        private static void Panel(CuiElementContainer c, string parent, string color, string min, string max,
+        static void Panel(CuiElementContainer c, string parent, string color, string min, string max,
             string name = null, bool cursor = false)
         {
             c.Add(new CuiPanel
@@ -3257,7 +3016,7 @@ namespace Oxide.Plugins
             }, parent, name);
         }
 
-        private static void Label(CuiElementContainer c, string parent, string text, int size, bool bold, TextAnchor align,
+        static void Label(CuiElementContainer c, string parent, string text, int size, bool bold, TextAnchor align,
             string color, string min, string max, string name = null)
         {
             c.Add(new CuiLabel
@@ -3267,7 +3026,7 @@ namespace Oxide.Plugins
             }, parent, name);
         }
 
-        private static void Button(CuiElementContainer c, string parent, string name, string command, string text, int size,
+        static void Button(CuiElementContainer c, string parent, string name, string command, string text, int size,
             string min, string max)
         {
             c.Add(new CuiButton
@@ -3278,7 +3037,7 @@ namespace Oxide.Plugins
             }, parent, name);
         }
 
-        private static void Image(CuiElementContainer c, string parent, string name, string url, string min, string max)
+        static void Image(CuiElementContainer c, string parent, string name, string url, string min, string max)
         {
             c.Add(new CuiElement
             {
@@ -3292,8 +3051,7 @@ namespace Oxide.Plugins
             });
         }
 
-        // backdrop, card and the accent lines at the top and bottom
-        private static CuiElementContainer Card(string overlay, string card, string accent, string overlayMin,
+        static CuiElementContainer Card(string overlay, string card, string accent, string overlayMin,
             string cardMin, string cardMax, bool cursor)
         {
             var c = new CuiElementContainer();
@@ -3304,8 +3062,7 @@ namespace Oxide.Plugins
             return c;
         }
 
-        // dark box with an accent bar on the left and the text in it
-        private static void TextBox(CuiElementContainer c, string card, string name, string accent, string min, string max,
+        static void TextBox(CuiElementContainer c, string card, string name, string accent, string min, string max,
             string barMax, string text, int size, string textMin, string textMax)
         {
             Panel(c, card, "0.11 0.11 0.14 1", min, max, name);
@@ -3313,11 +3070,9 @@ namespace Oxide.Plugins
             Label(c, name, text, size, false, TextAnchor.UpperLeft, "0.9 0.9 0.9 1", textMin, textMax);
         }
 
-        // pin the player where he stands and pause the speed / fly checks the
-        // pinning would trip
-        private void Freeze(BasePlayer player)
+        void Freeze(BasePlayer player)
         {
-            _frozenPositions[player.userID] = player.transform.position;
+            Frozen[player.userID] = player.transform.position;
             try
             {
                 player.PauseSpeedHackDetection();
@@ -3326,24 +3081,23 @@ namespace Oxide.Plugins
             catch { }
         }
 
-        // every 0.2 s: whoever drifted from his frozen spot goes back
-        private void EnforceFreezePositions()
+        void EnforceFreezePositions()
         {
-            if (_frozenPositions.Count == 0) return;
-            _frozenWork.Clear();
-            _frozenWork.AddRange(_frozenPositions.Keys);
-            foreach (var id in _frozenWork)
+            if (Frozen.Count == 0) return;
+            frozenWork.Clear();
+            frozenWork.AddRange(Frozen.Keys);
+            foreach (var id in frozenWork)
             {
                 var player = BasePlayer.FindByID(id);
                 if (player == null || !player.IsConnected)
                 {
-                    _frozenPositions.Remove(id);
-                    _hardWarnCommandIds.Remove(id);
+                    Frozen.Remove(id);
+                    HardWarns.Remove(id);
                     continue;
                 }
 
                 Vector3 frozenPos;
-                if (!_frozenPositions.TryGetValue(id, out frozenPos)
+                if (!Frozen.TryGetValue(id, out frozenPos)
                     || Vector3.Distance(player.transform.position, frozenPos) <= 0.5f) continue;
                 player.MovePosition(frozenPos);
                 player.SendNetworkUpdateImmediate();
@@ -3351,16 +3105,14 @@ namespace Oxide.Plugins
                 catch { }
             }
         }
-
         #endregion
 
         #region Warnings
+        // steam id, command id
+        readonly Dictionary<ulong, string> HardWarns = new Dictionary<ulong, string>();
 
-        // hard warned (frozen) players: steam id, command id
-        private readonly Dictionary<ulong, string> _hardWarnCommandIds = new Dictionary<ulong, string>();
-
-        // soft warn: banner top center for one player, gone after 20 s
-        private void ShowSoftWarnBanner(BasePlayer player, string message)
+        // soft warn, 20s banner
+        void ShowSoftWarnBanner(BasePlayer player, string message)
         {
             if (player == null) return;
             CuiHelper.DestroyUi(player, CuiWarnBanner);
@@ -3378,19 +3130,18 @@ namespace Oxide.Plugins
             });
         }
 
-        private void ShowGlobalWarnBanner(string message)
+        void ShowGlobalWarnBanner(string message)
         {
             foreach (var player in BasePlayer.activePlayerList)
                 if (player != null && !player.IsNpc) ShowSoftWarnBanner(player, message);
         }
 
-        // hard warn: full screen card, the player is frozen. the button only
-        // shows after 10 s, so nobody clicks it away unread
-        private void ShowHardWarnModal(BasePlayer player, string message, string commandId)
+        // hard warn, frozen, button after 10s
+        void ShowHardWarnModal(BasePlayer player, string message, string commandId)
         {
             if (player == null) return;
             CleanupPlayerWarning(player.userID);
-            _hardWarnCommandIds[player.userID] = commandId;
+            HardWarns[player.userID] = commandId;
             Freeze(player);
 
             string date = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC";
@@ -3413,7 +3164,7 @@ namespace Oxide.Plugins
 
             timer.Once(10f, () =>
             {
-                if (player == null || !player.IsConnected || !_hardWarnCommandIds.ContainsKey(player.userID)) return;
+                if (player == null || !player.IsConnected || !HardWarns.ContainsKey(player.userID)) return;
                 CuiHelper.DestroyUi(player, CuiWarnAck);
                 var btn = new CuiElementContainer();
                 Button(btn, CuiWarnCard, CuiWarnAck, $"sa.warn.ack {commandId}", "I HAVE READ AND UNDERSTOOD THIS WARNING", 11, "0.15 0.07", "0.85 0.2");
@@ -3423,10 +3174,10 @@ namespace Oxide.Plugins
             Puts($"Hard warn shown to {playerName} ({player.UserIDString}), command {commandId}");
         }
 
-        private void CleanupPlayerWarning(ulong playerId)
+        void CleanupPlayerWarning(ulong playerId)
         {
-            _frozenPositions.Remove(playerId);
-            _hardWarnCommandIds.Remove(playerId);
+            Frozen.Remove(playerId);
+            HardWarns.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
             if (player != null && player.IsConnected)
@@ -3436,18 +3187,16 @@ namespace Oxide.Plugins
             }
         }
 
-        // the button on the hard warn card
         [ConsoleCommand("sa.warn.ack")]
-        private void CcWarnAck(ConsoleSystem.Arg arg)
+        void CcWarnAck(ConsoleSystem.Arg arg)
         {
             var player = arg.Connection?.player as BasePlayer;
             if (player == null) return;
             string commandId = arg.GetString(0);
             if (string.IsNullOrEmpty(commandId)) return;
 
-            // has to match the warning we actually showed
             string shownId;
-            if (!_hardWarnCommandIds.TryGetValue(player.userID, out shownId) || shownId != commandId)
+            if (!HardWarns.TryGetValue(player.userID, out shownId) || shownId != commandId)
             {
                 Puts($"Warn ack from {player.displayName} does not match: expected {shownId}, got {commandId}");
                 return;
@@ -3455,7 +3204,6 @@ namespace Oxide.Plugins
 
             Puts($"{player.displayName} acknowledged hard warning {commandId}");
             CleanupPlayerWarning(player.userID);
-            // "done" makes a db trigger update player_warnings
             ConfirmCommands(new List<string> { commandId }, $"warn ack {commandId}");
             EnqueueEvent("warn_acknowledged", "admin", player.UserIDString, player.displayName, null,
                 new Dictionary<string, object>
@@ -3464,35 +3212,27 @@ namespace Oxide.Plugins
                     { "warn_type", "hard" }
                 });
         }
-
         #endregion
 
         #region Welcome screen
+        WelcomeConfig welcomeCfg;
 
-        // pushed by the backend on every command poll, null until the first one
-        private WelcomeConfig _welcomeConfig;
+        readonly HashSet<ulong> WelcomeOpen = new HashSet<ulong>();
 
-        // looking at the welcome card right now (frozen + god mode)
-        private readonly HashSet<ulong> _welcomeActive = new HashSet<ulong>();
+        // steam id, command id
+        readonly Dictionary<ulong, string> WelcomeTests = new Dictionary<ulong, string>();
 
-        // test sends from the dashboard on screen: steam id, command id
-        private readonly Dictionary<ulong, string> _welcomeTestIds = new Dictionary<ulong, string>();
+        readonly HashSet<ulong> WelcomeSeen = new HashSet<ulong>();
+        const string WelcomeDataFile = "SurvivalAdminsWelcome";
 
-        // clicked the button once. "first join" means until they acknowledge,
-        // not just the first connect
-        private readonly HashSet<ulong> _welcomeSeen = new HashSet<ulong>();
-        private const string WelcomeDataFile = "SurvivalAdminsWelcome";
-
-        // commandId null = real first join, the ack marks them as seen.
-        // commandId set = test from the dashboard, the ack confirms the command
-        // and leaves the seen list alone
-        private void ShowWelcomeScreen(BasePlayer player, WelcomeConfig cfg, string commandId)
+        // commandId null = real first join, set = dashboard test
+        void ShowWelcomeScreen(BasePlayer player, WelcomeConfig cfg, string commandId)
         {
             if (player == null || cfg == null) return;
 
             CleanupWelcome(player.userID);
-            _welcomeActive.Add(player.userID);
-            if (commandId != null) _welcomeTestIds[player.userID] = commandId;
+            WelcomeOpen.Add(player.userID);
+            if (commandId != null) WelcomeTests[player.userID] = commandId;
             Freeze(player);
 
             string title = string.IsNullOrEmpty(cfg.Title) ? "Welcome to the server" : cfg.Title;
@@ -3512,30 +3252,28 @@ namespace Oxide.Plugins
             Puts($"Welcome screen shown to {player.displayName} ({player.UserIDString}), token {token}");
         }
 
-        private void CleanupWelcome(ulong playerId)
+        void CleanupWelcome(ulong playerId)
         {
-            bool wasActive = _welcomeActive.Remove(playerId);
-            _welcomeTestIds.Remove(playerId);
-            // a hard warn keeps its own freeze
-            if (wasActive && !_hardWarnCommandIds.ContainsKey(playerId))
-                _frozenPositions.Remove(playerId);
+            bool wasActive = WelcomeOpen.Remove(playerId);
+            WelcomeTests.Remove(playerId);
+            if (wasActive && !HardWarns.ContainsKey(playerId))
+                Frozen.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
             if (player != null && player.IsConnected)
                 CuiHelper.DestroyUi(player, CuiWelcomeOverlay);
         }
 
-        // the button on the welcome card. it carries the token the card was
-        // drawn with, anything else was typed by hand and is ignored
+        // token has to match
         [ConsoleCommand("sa.welcome.ack")]
-        private void CcWelcomeAck(ConsoleSystem.Arg arg)
+        void CcWelcomeAck(ConsoleSystem.Arg arg)
         {
             var player = arg.Connection?.player as BasePlayer;
-            if (player == null || !_welcomeActive.Contains(player.userID)) return;
+            if (player == null || !WelcomeOpen.Contains(player.userID)) return;
 
             string token = arg.GetString(0);
             string testId;
-            bool isTest = _welcomeTestIds.TryGetValue(player.userID, out testId);
+            bool isTest = WelcomeTests.TryGetValue(player.userID, out testId);
             if (isTest ? token != testId : !string.IsNullOrEmpty(token) && token != "organic") return;
 
             CleanupWelcome(player.userID);
@@ -3545,18 +3283,18 @@ namespace Oxide.Plugins
                 Puts($"{player.displayName} acknowledged the welcome test {testId}");
                 return;
             }
-            _welcomeSeen.Add(player.userID);
+            WelcomeSeen.Add(player.userID);
             SaveWelcomeSeen();
             Puts($"{player.displayName} acknowledged the welcome screen");
         }
 
-        private void LoadWelcomeSeen()
+        void LoadWelcomeSeen()
         {
             try
             {
                 var stored = Interface.Oxide.DataFileSystem.ReadObject<WelcomeFile>(WelcomeDataFile);
-                LoadIds(_welcomeSeen, stored?.Seen);
-                Puts($"Loaded {_welcomeSeen.Count} welcome acknowledgement(s)");
+                LoadIds(WelcomeSeen, stored?.Seen);
+                Puts($"Loaded {WelcomeSeen.Count} welcome acknowledgement(s)");
             }
             catch (Exception ex)
             {
@@ -3564,13 +3302,13 @@ namespace Oxide.Plugins
             }
         }
 
-        private void SaveWelcomeSeen()
+        void SaveWelcomeSeen()
         {
-            try { Interface.Oxide.DataFileSystem.WriteObject(WelcomeDataFile, new WelcomeFile { Seen = IdStrings(_welcomeSeen) }); }
+            try { Interface.Oxide.DataFileSystem.WriteObject(WelcomeDataFile, new WelcomeFile { Seen = IdStrings(WelcomeSeen) }); }
             catch (Exception ex) { PrintWarning($"Could not save the welcome list: {ex.Message}"); }
         }
 
-        private static void LoadIds(HashSet<ulong> into, List<string> ids)
+        static void LoadIds(HashSet<ulong> into, List<string> ids)
         {
             into.Clear();
             if (ids == null) return;
@@ -3581,46 +3319,36 @@ namespace Oxide.Plugins
             }
         }
 
-        private static List<string> IdStrings(IEnumerable<ulong> ids)
+        static List<string> IdStrings(IEnumerable<ulong> ids)
         {
             var list = new List<string>();
             foreach (var id in ids) list.Add(id.ToString());
             return list;
         }
-
         #endregion
 
         #region Discord gate (PRO)
+        DiscordGateConfig gateCfg;
 
-        // pushed by the backend on every command poll. while it's on, unlinked
-        // players are frozen behind it until /salink works, and the welcome
-        // screen is not shown
-        private DiscordGateConfig _discordGate;
+        bool GateOn => gateCfg != null && gateCfg.Enabled && !string.IsNullOrEmpty(gateCfg.InviteUrl);
 
-        private bool GateOn => _discordGate != null && _discordGate.Enabled && !string.IsNullOrEmpty(_discordGate.InviteUrl);
+        readonly HashSet<ulong> GateOpen = new HashSet<ulong>();
 
-        // held at the gate right now (frozen + god mode)
-        private readonly HashSet<ulong> _discordGateActive = new HashSet<ulong>();
+        readonly HashSet<ulong> LinkedIds = new HashSet<ulong>();
+        const string LinkedDataFile = "SurvivalAdminsDiscordLinked";
 
-        // known to be linked, so they are never gated or looked up again. a
-        // player only gets linked through /salink in game, so this catches every
-        // local link. the backend check is a backstop for a fresh data file
-        private readonly HashSet<ulong> _discordLinkedSeen = new HashSet<ulong>();
-        private const string LinkedDataFile = "SurvivalAdminsDiscordLinked";
-
-        private class GateStrings
+        class GateStrings
         {
             public string Title;
-            public string Body;      // {0} = invite
+            public string Body; // {0} = invite
             public string ChatIntro;
             public string ChatLink;
             public string ChatSteps;
             public string ScanHint;
         }
 
-        // by client language. steam reports norwegian as "no", so no / nb / nn all
-        // land in nb. anything else gets english
-        private static readonly Dictionary<string, GateStrings> GateTexts = new Dictionary<string, GateStrings>
+        // no / nb / nn -> nb, rest english
+        static readonly Dictionary<string, GateStrings> GateTexts = new Dictionary<string, GateStrings>
         {
             ["de"] = new GateStrings
             {
@@ -3709,7 +3437,7 @@ namespace Oxide.Plugins
             }
         };
 
-        private GateStrings GateTextsFor(BasePlayer player)
+        GateStrings GateTextsFor(BasePlayer player)
         {
             string code = "en";
             try { code = (lang.GetLanguage(player.UserIDString) ?? "en").ToLowerInvariant(); }
@@ -3721,34 +3449,31 @@ namespace Oxide.Plugins
             return GateTexts["en"];
         }
 
-        // linked (local cache, then one backend check): nothing happens.
-        // everyone else gets the gate a moment later
-        private void TryShowDiscordGate(BasePlayer player)
+        void TryShowDiscordGate(BasePlayer player)
         {
             if (player == null) return;
             var pid = player.userID;
-            if (_discordLinkedSeen.Contains(pid)) return;
+            if (LinkedIds.Contains(pid)) return;
 
-            // a network error counts as unlinked: the owner wants linking enforced
+            // network error = unlinked
             CheckDiscordLinked(player.UserIDString, linked =>
             {
                 if (linked)
                 {
-                    _discordLinkedSeen.Add(pid);
+                    LinkedIds.Add(pid);
                     SaveDiscordLinked();
                     return;
                 }
-                // wait until the client is out of the loading screen, like the welcome
                 timer.Once(5.0f, () =>
                 {
                     var p = BasePlayer.FindByID(pid);
-                    if (p != null && p.IsConnected && GateOn && !_discordLinkedSeen.Contains(pid) && !_discordGateActive.Contains(pid))
-                        ShowDiscordGate(p, _discordGate.InviteUrl);
+                    if (p != null && p.IsConnected && GateOn && !LinkedIds.Contains(pid) && !GateOpen.Contains(pid))
+                        ShowDiscordGate(p, gateCfg.InviteUrl);
                 });
             });
         }
 
-        private void CheckDiscordLinked(string steamId, Action<bool> onResult)
+        void CheckDiscordLinked(string steamId, Action<bool> onResult)
         {
             string payload = JsonConvert.SerializeObject(new Dictionary<string, object> { { "steam_id", steamId } });
             Post("/discord/is-linked", payload, 10f, (code, response) =>
@@ -3768,22 +3493,19 @@ namespace Oxide.Plugins
             });
         }
 
-        private void ShowDiscordGate(BasePlayer player, string invite)
+        void ShowDiscordGate(BasePlayer player, string invite)
         {
             if (player == null || string.IsNullOrEmpty(invite)) return;
 
             CleanupDiscordGate(player.userID);
-            _discordGateActive.Add(player.userID);
+            GateOpen.Add(player.userID);
             Freeze(player);
 
             var s = GateTextsFor(player);
 
-            // a phone scan is the one way in that needs no typing at all
             string qrUrl = "https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=10&data=" + Uri.EscapeDataString(invite);
 
-            // the backdrop only covers the top 70 %, chat has to stay usable for
-            // /salink. no CursorEnabled either: that puts the client into ui mode
-            // and eats the chat key, opening chat brings the cursor anyway
+            // no CursorEnabled, chat has to work for /salink
             var c = Card(CuiDiscordOverlay, CuiDiscordCard, Blurple, "0 0.3", "0.27 0.37", "0.73 0.97", false);
             Image(c, CuiDiscordCard, "SA_DiscordLogo", LogoUrl, "0.05 0.9", "0.1 0.955");
             Label(c, CuiDiscordCard, "SurvivalAdmins", 13, true, TextAnchor.MiddleLeft, Blurple + " 1", "0.115 0.9", "0.7 0.955");
@@ -3791,15 +3513,12 @@ namespace Oxide.Plugins
             Label(c, CuiDiscordCard, s.Title, 21, true, TextAnchor.MiddleLeft, "1 1 1 1", "0.05 0.78", "0.95 0.87");
             TextBox(c, CuiDiscordCard, "SA_DiscordBody", Blurple, "0.04 0.07", "0.58 0.76", "0.02 1",
                 string.Format(s.Body, invite), 12, "0.05 0.03", "0.97 0.97");
-            // white plate behind the qr code (quiet zone). roughly square on 16:9,
-            // the slight stretch is within the qr error correction
             Panel(c, CuiDiscordCard, "1 1 1 1", "0.62 0.20", "0.95 0.62", "SA_DiscordQrBg");
             Image(c, "SA_DiscordQrBg", "SA_DiscordQr", qrUrl, "0.07 0.07", "0.93 0.93");
             Label(c, CuiDiscordCard, s.ScanHint, 12, true, TextAnchor.MiddleCenter, Blurple + " 1", "0.60 0.1", "0.97 0.18");
             CuiHelper.AddUi(player, c);
 
-            // cui buttons can't open urls, chat can. rust only turns a url into a
-            // link when it stands alone on its line
+            // url has to stand alone to be clickable
             if (player.IsConnected)
             {
                 player.ChatMessage($"[SurvivalAdmins] {s.ChatIntro}");
@@ -3811,27 +3530,24 @@ namespace Oxide.Plugins
             Puts($"Discord gate shown to {player.displayName} ({player.UserIDString})");
         }
 
-        // no Resume*HackDetection here: that doesn't exist in this game version,
-        // the pause runs out by itself
-        private void CleanupDiscordGate(ulong playerId)
+        void CleanupDiscordGate(ulong playerId)
         {
-            bool wasActive = _discordGateActive.Remove(playerId);
-            // don't take a hard warn's or the welcome's freeze away
-            if (wasActive && !_hardWarnCommandIds.ContainsKey(playerId) && !_welcomeActive.Contains(playerId))
-                _frozenPositions.Remove(playerId);
+            bool wasActive = GateOpen.Remove(playerId);
+            if (wasActive && !HardWarns.ContainsKey(playerId) && !WelcomeOpen.Contains(playerId))
+                Frozen.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
             if (player != null && player.IsConnected)
                 CuiHelper.DestroyUi(player, CuiDiscordOverlay);
         }
 
-        private void LoadDiscordLinked()
+        void LoadDiscordLinked()
         {
             try
             {
                 var stored = Interface.Oxide.DataFileSystem.ReadObject<LinkedFile>(LinkedDataFile);
-                LoadIds(_discordLinkedSeen, stored?.Linked);
-                Puts($"Loaded {_discordLinkedSeen.Count} discord link(s)");
+                LoadIds(LinkedIds, stored?.Linked);
+                Puts($"Loaded {LinkedIds.Count} discord link(s)");
             }
             catch (Exception ex)
             {
@@ -3839,14 +3555,14 @@ namespace Oxide.Plugins
             }
         }
 
-        private void SaveDiscordLinked()
+        void SaveDiscordLinked()
         {
-            try { Interface.Oxide.DataFileSystem.WriteObject(LinkedDataFile, new LinkedFile { Linked = IdStrings(_discordLinkedSeen) }); }
+            try { Interface.Oxide.DataFileSystem.WriteObject(LinkedDataFile, new LinkedFile { Linked = IdStrings(LinkedIds) }); }
             catch (Exception ex) { PrintWarning($"Could not save the discord link list: {ex.Message}"); }
         }
 
         [ChatCommand("salink")]
-        private void CmdSaLink(BasePlayer player, string command, string[] args)
+        void CmdSaLink(BasePlayer player, string command, string[] args)
         {
             if (player == null) return;
             if (args == null || args.Length < 1 || string.IsNullOrEmpty(args[0]))
@@ -3885,8 +3601,7 @@ namespace Oxide.Plugins
                 if (ok)
                 {
                     player.ChatMessage("[SurvivalAdmins] Your Discord account is now linked.");
-                    // remember it and let them move right away
-                    _discordLinkedSeen.Add(player.userID);
+                    LinkedIds.Add(player.userID);
                     SaveDiscordLinked();
                     CleanupDiscordGate(player.userID);
                     return;
@@ -3906,14 +3621,11 @@ namespace Oxide.Plugins
                 }
             });
         }
-
         #endregion
 
         #region Raid: base buckets
-
-        // one bucket per attacker + base owner, emitted as raid_damage once the
-        // attacker stopped hitting for raid_aggregation_seconds
-        private class RaidBucket
+        // attacker + base owner
+        class RaidBucket
         {
             public string AttackerId;
             public string AttackerName;
@@ -3929,42 +3641,35 @@ namespace Oxide.Plugins
             public bool SelfDamage;
         }
 
-        private readonly Dictionary<PairKey, RaidBucket> _raids = new Dictionary<PairKey, RaidBucket>();
-        private readonly List<PairKey> _staleKeys = new List<PairKey>();
+        readonly Dictionary<PairKey, RaidBucket> Raids = new Dictionary<PairKey, RaidBucket>();
+        readonly List<PairKey> staleKeys = new List<PairKey>();
 
-        // victim = owner of the base (tool cupboard), cached per entity for a
-        // minute so the spatial cupboard lookup doesn't run on every hit
-        private class OwnerCacheEntry
+        // owner cache, 1 min
+        class OwnerCacheEntry
         {
             public ulong Owner;
             public DateTime At;
         }
 
-        private readonly Dictionary<ulong, OwnerCacheEntry> _victimOwnerCache = new Dictionary<ulong, OwnerCacheEntry>();
+        readonly Dictionary<ulong, OwnerCacheEntry> OwnerCache = new Dictionary<ulong, OwnerCacheEntry>();
 
-        // runs for every damage tick, so the cheap OwnerID test comes first.
-        // OwnerID 0 only counts for clear building types (decay edge cases where
-        // the cupboard died and took the ownership along), world spawns like
-        // barrels and crates have 0 too. anything a player owns can take raid
-        // damage: walls, doors, boxes, ovens, bags, locks, signs, traps ...
-        private static bool IsStructuralTarget(BaseCombatEntity entity)
+        // OwnerID first, it's cheap
+        static bool IsStructuralTarget(BaseCombatEntity entity)
         {
             if (entity == null) return false;
             if (entity.OwnerID == 0)
                 return entity is BuildingBlock || entity is Door || entity is BuildingPrivlidge;
-            // cows, sheep and chickens get an owner from their trough, they are
-            // animals and not part of a base
+            // no animals
             return !(entity is BasePlayer) && !(entity is BaseNpc) && !(entity is Rust.Ai.Gen2.BaseNPC2);
         }
 
-        // the victim is the cupboard owner of the base, not whoever placed the
-        // block. otherwise one raid splits over several "victims"
-        private ulong ResolveVictimOwner(BaseCombatEntity entity)
+        // victim = cupboard owner
+        ulong ResolveVictimOwner(BaseCombatEntity entity)
         {
             if (entity == null) return 0;
             ulong key = entity.net != null ? entity.net.ID.Value : 0;
             OwnerCacheEntry c;
-            if (key != 0 && _victimOwnerCache.TryGetValue(key, out c) && (DateTime.UtcNow - c.At).TotalSeconds < 60)
+            if (key != 0 && OwnerCache.TryGetValue(key, out c) && (DateTime.UtcNow - c.At).TotalSeconds < 60)
                 return c.Owner;
 
             ulong owner = entity.OwnerID;
@@ -3977,21 +3682,20 @@ namespace Oxide.Plugins
 
             if (key != 0)
             {
-                if (_victimOwnerCache.Count > 5000) _victimOwnerCache.Clear();
-                _victimOwnerCache[key] = new OwnerCacheEntry { Owner = owner, At = DateTime.UtcNow };
+                if (OwnerCache.Count > 5000) OwnerCache.Clear();
+                OwnerCache[key] = new OwnerCacheEntry { Owner = owner, At = DateTime.UtcNow };
             }
             return owner;
         }
 
-        // no attacker on death = it fell after the part under it went. if the same
-        // base had a raid bucket within 20 s and 60 m, that raider gets it
-        private void TryAttributeCollapse(BaseCombatEntity entity)
+        // collapse after raid, 20s / 60m
+        void TryAttributeCollapse(BaseCombatEntity entity)
         {
-            if (entity == null || entity.net == null || _raids.Count == 0) return;
+            if (entity == null || entity.net == null || Raids.Count == 0) return;
             ulong victim = ResolveVictimOwner(entity);
             var pos = entity.transform.position;
             RaidBucket best = null;
-            foreach (var b in _raids.Values)
+            foreach (var b in Raids.Values)
             {
                 if (b.VictimOwner != victim) continue;
                 if ((DateTime.UtcNow - b.LastHitAt).TotalSeconds > 20) continue;
@@ -4021,7 +3725,7 @@ namespace Oxide.Plugins
             }, true);
         }
 
-        private static bool IsExplosiveDamage(HitInfo info)
+        static bool IsExplosiveDamage(HitInfo info)
         {
             if (info?.damageTypes == null) return false;
             var major = info.damageTypes.GetMajorityDamageType();
@@ -4030,13 +3734,13 @@ namespace Oxide.Plugins
                 || major == Rust.DamageType.AntiVehicle;
         }
 
-        private void RecordRaidDamage(BasePlayer attacker, BaseCombatEntity target, HitInfo info, bool destroyed)
+        void RecordRaidDamage(BasePlayer attacker, BaseCombatEntity target, HitInfo info, bool destroyed)
         {
             ulong victimId = ResolveVictimOwner(target);
             var key = new PairKey(attacker.userID, victimId);
 
             RaidBucket b;
-            if (!_raids.TryGetValue(key, out b))
+            if (!Raids.TryGetValue(key, out b))
             {
                 b = new RaidBucket
                 {
@@ -4047,7 +3751,7 @@ namespace Oxide.Plugins
                     StartedAt = DateTime.UtcNow,
                     SelfDamage = IsSelfOrTeammate(attacker, victimId)
                 };
-                _raids[key] = b;
+                Raids[key] = b;
             }
             b.LastHitAt = DateTime.UtcNow;
             b.LastHitPosition = target.transform.position;
@@ -4058,35 +3762,35 @@ namespace Oxide.Plugins
             Bump(b.Explosives, WeaponPrefab(info) ?? "unknown");
         }
 
-        private static void Bump(Dictionary<string, int> counts, string key)
+        static void Bump(Dictionary<string, int> counts, string key)
         {
             int have;
             counts.TryGetValue(key, out have);
             counts[key] = have + 1;
         }
 
-        private void FlushStaleRaids()
+        void FlushStaleRaids()
         {
-            if (_raids.Count == 0) return;
-            var cutoff = DateTime.UtcNow.AddSeconds(-_config.RaidAggregationSeconds);
-            _staleKeys.Clear();
-            foreach (var kv in _raids)
-                if (kv.Value.LastHitAt < cutoff) _staleKeys.Add(kv.Key);
-            foreach (var key in _staleKeys)
+            if (Raids.Count == 0) return;
+            var cutoff = DateTime.UtcNow.AddSeconds(-config.RaidAggregationSeconds);
+            staleKeys.Clear();
+            foreach (var kv in Raids)
+                if (kv.Value.LastHitAt < cutoff) staleKeys.Add(kv.Key);
+            foreach (var key in staleKeys)
             {
-                EmitRaid(_raids[key]);
-                _raids.Remove(key);
+                EmitRaid(Raids[key]);
+                Raids.Remove(key);
             }
-            _staleKeys.Clear();
+            staleKeys.Clear();
         }
 
-        private void FlushAllRaids()
+        void FlushAllRaids()
         {
-            foreach (var b in _raids.Values) EmitRaid(b);
-            _raids.Clear();
+            foreach (var b in Raids.Values) EmitRaid(b);
+            Raids.Clear();
         }
 
-        private void EmitRaid(RaidBucket b)
+        void EmitRaid(RaidBucket b)
         {
             string victimId = b.VictimOwner.ToString();
             EnqueueEvent("raid_damage", "raid", b.AttackerId, b.AttackerName, victimId,
@@ -4103,20 +3807,18 @@ namespace Oxide.Plugins
                     { "self_damage", b.SelfDamage }
                 });
         }
-
         #endregion
 
         #region Raid: per entity buckets
-
-        // one bucket per attacker + entity, emitted as entity_damaged / entity_destroyed
-        private class EntityDamageState
+        // attacker + entity
+        class EntityDamageState
         {
             public PairKey Key;
             public string AttackerId;
             public string AttackerName;
             public ulong EntityNetId;
             public string EntityPrefab;
-            public string BuildingGrade;       // twig / wood / stone / metal / hqm or ""
+            public string BuildingGrade; // twig / wood / stone / metal / hqm or ""
             public string VictimOwnerId;
             public string VictimOwnerName;
             public Vector3 Position;
@@ -4130,23 +3832,17 @@ namespace Oxide.Plugins
             public bool Collapse;
         }
 
-        private readonly Dictionary<PairKey, EntityDamageState> _entityDamage = new Dictionary<PairKey, EntityDamageState>();
-        // entity net id, the bucket hit last. saves OnEntityKill searching them all
-        private readonly Dictionary<ulong, EntityDamageState> _lastHitOn = new Dictionary<ulong, EntityDamageState>();
+        readonly Dictionary<PairKey, EntityDamageState> EntityDamage = new Dictionary<PairKey, EntityDamageState>();
+        readonly Dictionary<ulong, EntityDamageState> LastHit = new Dictionary<ulong, EntityDamageState>();
 
-        // net ids entity_destroyed already went out for. OnEntityDeath and
-        // OnEntityKill both fire, this keeps it to one. oldest drop out at 5000
-        private const int DestroyedDedupCap = 5000;
-        private readonly HashSet<ulong> _destroyedEntities = new HashSet<ulong>();
-        private readonly Queue<ulong> _destroyedOrder = new Queue<ulong>();
+        const int DestroyedDedupCap = 5000;
+        readonly HashSet<ulong> Destroyed = new HashSet<ulong>();
+        readonly Queue<ulong> DestroyedOrder = new Queue<ulong>();
 
-        // own structure or a teammate's. the team lookup only when needed
-        private static bool IsSelfOrTeammate(BasePlayer attacker, BaseCombatEntity target)
-        {
-            return attacker != null && target != null && IsSelfOrTeammate(attacker, target.OwnerID);
-        }
+        static bool IsSelfOrTeammate(BasePlayer attacker, BaseCombatEntity target) =>
+            attacker != null && target != null && IsSelfOrTeammate(attacker, target.OwnerID);
 
-        private static bool IsSelfOrTeammate(BasePlayer attacker, ulong ownerId)
+        static bool IsSelfOrTeammate(BasePlayer attacker, ulong ownerId)
         {
             if (attacker == null || ownerId == 0) return false;
             if (ownerId == attacker.userID) return true;
@@ -4156,7 +3852,7 @@ namespace Oxide.Plugins
             return team != null && team.members != null && team.members.Contains(ownerId);
         }
 
-        private static string GetBuildingGrade(BaseCombatEntity entity)
+        static string GetBuildingGrade(BaseCombatEntity entity)
         {
             var bb = entity as BuildingBlock;
             if (bb == null) return "";
@@ -4171,27 +3867,23 @@ namespace Oxide.Plugins
             }
         }
 
-        private static PairKey EntityKey(BasePlayer attacker, BaseCombatEntity entity)
-        {
-            return new PairKey(attacker.userID, entity.net.ID.Value);
-        }
+        static PairKey EntityKey(BasePlayer attacker, BaseCombatEntity entity) => new PairKey(attacker.userID, entity.net.ID.Value);
 
-        // Rust.DamageType as "explosion" etc., built once per value
-        private static readonly string[] DamageNames = new string[64];
+        static readonly string[] DamageNames = new string[64];
 
-        private static string DamageName(Rust.DamageType type)
+        static string DamageName(Rust.DamageType type)
         {
             int i = (int)type;
             if (i < 0 || i >= DamageNames.Length) return type.ToString().ToLowerInvariant();
             return DamageNames[i] ?? (DamageNames[i] = type.ToString().ToLowerInvariant());
         }
 
-        private void RecordEntityDamage(BasePlayer attacker, BaseCombatEntity target, HitInfo info, bool destroyed)
+        void RecordEntityDamage(BasePlayer attacker, BaseCombatEntity target, HitInfo info, bool destroyed)
         {
             var key = EntityKey(attacker, target);
 
             EntityDamageState s;
-            if (!_entityDamage.TryGetValue(key, out s))
+            if (!EntityDamage.TryGetValue(key, out s))
             {
                 ulong victimId = ResolveVictimOwner(target);
                 s = new EntityDamageState
@@ -4208,10 +3900,10 @@ namespace Oxide.Plugins
                     VictimOwnerName = ResolveName(victimId),
                     SelfDamage = IsSelfOrTeammate(attacker, victimId)
                 };
-                _entityDamage[key] = s;
+                EntityDamage[key] = s;
                 SetKillHook(true);
             }
-            _lastHitOn[s.EntityNetId] = s;
+            LastHit[s.EntityNetId] = s;
 
             s.LastHitAt = DateTime.UtcNow;
             s.HitCount++;
@@ -4224,56 +3916,51 @@ namespace Oxide.Plugins
                 EmitEntity(s, true);
         }
 
-        // true = first time we see this net id destroyed, go ahead and emit.
-        // false = the other hook (death or kill) was faster
-        private bool MarkDestroyed(ulong entityNetId)
+        // false = other hook was faster
+        bool MarkDestroyed(ulong entityNetId)
         {
-            if (!_destroyedEntities.Add(entityNetId)) return false;
-            _destroyedOrder.Enqueue(entityNetId);
-            while (_destroyedOrder.Count > DestroyedDedupCap)
-                _destroyedEntities.Remove(_destroyedOrder.Dequeue());
+            if (!Destroyed.Add(entityNetId)) return false;
+            DestroyedOrder.Enqueue(entityNetId);
+            while (DestroyedOrder.Count > DestroyedDedupCap)
+                Destroyed.Remove(DestroyedOrder.Dequeue());
             return true;
         }
 
-        private void FlushStaleEntityDamage()
+        void FlushStaleEntityDamage()
         {
-            if (_entityDamage.Count == 0) return;
-            var cutoff = DateTime.UtcNow.AddSeconds(-_config.RaidAggregationSeconds);
-            _staleKeys.Clear();
-            foreach (var kv in _entityDamage)
-                if (kv.Value.LastHitAt < cutoff) _staleKeys.Add(kv.Key);
-            foreach (var key in _staleKeys)
+            if (EntityDamage.Count == 0) return;
+            var cutoff = DateTime.UtcNow.AddSeconds(-config.RaidAggregationSeconds);
+            staleKeys.Clear();
+            foreach (var kv in EntityDamage)
+                if (kv.Value.LastHitAt < cutoff) staleKeys.Add(kv.Key);
+            foreach (var key in staleKeys)
             {
-                EmitEntity(_entityDamage[key], false);
+                EmitEntity(EntityDamage[key], false);
                 DropEntityBucket(key);
             }
-            _staleKeys.Clear();
+            staleKeys.Clear();
         }
 
-        // the bucket goes away without another event (destroyed was already sent)
-        private void DropEntityBucket(PairKey key)
+        void DropEntityBucket(PairKey key)
         {
             EntityDamageState s;
-            if (!_entityDamage.TryGetValue(key, out s)) return;
-            _entityDamage.Remove(key);
+            if (!EntityDamage.TryGetValue(key, out s)) return;
+            EntityDamage.Remove(key);
             EntityDamageState last;
-            if (_lastHitOn.TryGetValue(s.EntityNetId, out last) && last == s)
-                _lastHitOn.Remove(s.EntityNetId);
+            if (LastHit.TryGetValue(s.EntityNetId, out last) && last == s)
+                LastHit.Remove(s.EntityNetId);
         }
 
-        private void FlushAllEntityDamage()
+        void FlushAllEntityDamage()
         {
-            foreach (var s in _entityDamage.Values) EmitEntity(s, false);
-            _entityDamage.Clear();
-            _lastHitOn.Clear();
+            foreach (var s in EntityDamage.Values) EmitEntity(s, false);
+            EntityDamage.Clear();
+            LastHit.Clear();
         }
 
-        private void EmitEntity(EntityDamageState s, bool destroyed)
+        void EmitEntity(EntityDamageState s, bool destroyed)
         {
-            // a few stray bullets on a stone wall during a gunfight are no raid.
-            // damaged-only buckets without explosive or fire damage and under
-            // 25 HP are dropped, they only flooded the log and pushed real raids
-            // out of the per type retention limit
+            // skip small damage-only buckets
             if (!destroyed && s.TotalDamage < 25f
                 && !s.DamageTypes.ContainsKey("explosion") && !s.DamageTypes.ContainsKey("heat"))
                 return;
@@ -4297,46 +3984,39 @@ namespace Oxide.Plugins
                 });
         }
 
-        // every second: close stale raid buckets and switch the on demand hooks
-        // off again once nothing needs them. done here and not in the hooks, so
-        // a busy fight doesn't flip them back and forth
-        private void Housekeeping()
+        void Housekeeping()
         {
             FlushStaleRaids();
             FlushStaleEntityDamage();
-            if (_killHookOn && _entityDamage.Count == 0) SetKillHook(false);
-            if (_itemAddHookOn && _boxes.Count == 0 && _pendingSplit == null) SetItemAddHook(false);
+            if (killHookOn && EntityDamage.Count == 0) SetKillHook(false);
+            if (addHookOn && Boxes.Count == 0 && pendingSplit == null) SetItemAddHook(false);
         }
 
-        // sa.raidstatus: a quick look at what is open when something feels off
         [ConsoleCommand("sa.raidstatus")]
-        private void CcRaidStatus(ConsoleSystem.Arg arg)
+        void CcRaidStatus(ConsoleSystem.Arg arg)
         {
             if (arg.Connection != null && !arg.IsAdmin) return;
-            // ReplyWith keeps only the last call, so one block of text
             var sb = new StringBuilder();
             sb.AppendLine("Raid status:");
-            sb.AppendLine($"  category enabled:    {_config.Categories.Raid}");
-            sb.AppendLine($"  open raid buckets:   {_raids.Count}");
-            sb.AppendLine($"  open entity buckets: {_entityDamage.Count}");
-            sb.AppendLine($"  destroyed dedup:     {_destroyedEntities.Count} entries");
-            sb.AppendLine($"  event buffer:        {_buffer.Count} pending ({_droppedEvents} dropped)");
-            sb.AppendLine($"  flush in flight:     {_flushInFlight}");
-            sb.AppendLine($"  hooks: kill {(_killHookOn ? "on" : "off")}, item add {(_itemAddHookOn ? "on" : "off")}, anticheat {(_acEnabled ? "on" : "off")}");
-            if (_entityDamage.Count > 0)
+            sb.AppendLine($"  category enabled:    {config.Categories.Raid}");
+            sb.AppendLine($"  open raid buckets:   {Raids.Count}");
+            sb.AppendLine($"  open entity buckets: {EntityDamage.Count}");
+            sb.AppendLine($"  destroyed dedup:     {Destroyed.Count} entries");
+            sb.AppendLine($"  event buffer:        {EventBuffer.Count} pending ({dropped} dropped)");
+            sb.AppendLine($"  flush in flight:     {flushBusy}");
+            sb.AppendLine($"  hooks: kill {(killHookOn ? "on" : "off")}, item add {(addHookOn ? "on" : "off")}, anticheat {(acOn ? "on" : "off")}");
+            if (EntityDamage.Count > 0)
             {
                 sb.AppendLine("  recent entities:");
-                foreach (var s in _entityDamage.Values.Take(5))
+                foreach (var s in EntityDamage.Values.Take(5))
                     sb.AppendLine($"    {s.AttackerName} on {s.EntityPrefab} ({s.HitCount} hits, {s.TotalDamage:F0} dmg, victim {s.VictimOwnerName})");
             }
             arg.ReplyWith(sb.ToString().TrimEnd());
         }
 
-        // sa.raidtest: a fake entity_destroyed past all filters. if it doesn't
-        // reach the dashboard within a few seconds, the problem is http or the
-        // backend, not the hooks
+        // sa.raidtest - fake entity_destroyed
         [ConsoleCommand("sa.raidtest")]
-        private void CcRaidTest(ConsoleSystem.Arg arg)
+        void CcRaidTest(ConsoleSystem.Arg arg)
         {
             if (arg.Connection != null && !arg.IsAdmin) return;
             var attackerId = arg.Connection?.userid.ToString() ?? "76561198000000001";
@@ -4361,44 +4041,39 @@ namespace Oxide.Plugins
             arg.ReplyWith("Synthetic raid event queued and sent");
             Puts("sa.raidtest fired, check the dashboard within 5 s");
         }
-
         #endregion
 
         #region Transport
+        const int MaxBufferedEvents = 10000;
 
-        // backend down for a long time: the oldest events go, instead of the
-        // buffer growing without limit
-        private const int MaxBufferedEvents = 10000;
+        readonly List<QueuedEvent> EventBuffer = new List<QueuedEvent>();
+        int dropped;
+        DateTime droppedWarn = DateTime.MinValue;
+        bool flushBusy;
+        int flushFails;
 
-        private readonly List<QueuedEvent> _buffer = new List<QueuedEvent>();
-        private int _droppedEvents;
-        private DateTime _droppedWarnAt = DateTime.MinValue;
-        private bool _flushInFlight;
-        private int _consecutiveFlushFailures;
-
-        private void EnqueueEvent(string eventType, string category, string steamId, string username, string targetId,
+        void EnqueueEvent(string eventType, string category, string steamId, string username, string targetId,
             Dictionary<string, object> data)
         {
-            // without server code and secret nothing would ever send it
-            if (!_configured) return;
+            if (!configured) return;
 
             data = data ?? new Dictionary<string, object>();
             if (!string.IsNullOrEmpty(username) && !data.ContainsKey("username"))
                 data["username"] = username;
 
-            if (_buffer.Count >= MaxBufferedEvents)
+            if (EventBuffer.Count >= MaxBufferedEvents)
             {
                 int drop = MaxBufferedEvents / 10;
-                _buffer.RemoveRange(0, drop);
-                _droppedEvents += drop;
-                if ((DateTime.UtcNow - _droppedWarnAt).TotalSeconds > 60)
+                EventBuffer.RemoveRange(0, drop);
+                dropped += drop;
+                if ((DateTime.UtcNow - droppedWarn).TotalSeconds > 60)
                 {
-                    _droppedWarnAt = DateTime.UtcNow;
-                    PrintWarning($"Event buffer full ({MaxBufferedEvents}), dropped the oldest events ({_droppedEvents} so far)");
+                    droppedWarn = DateTime.UtcNow;
+                    PrintWarning($"Event buffer full ({MaxBufferedEvents}), dropped the oldest events ({dropped} so far)");
                 }
             }
 
-            _buffer.Add(new QueuedEvent
+            EventBuffer.Add(new QueuedEvent
             {
                 At = Iso(DateTime.UtcNow),
                 Type = eventType,
@@ -4409,59 +4084,50 @@ namespace Oxide.Plugins
             });
         }
 
-        // force (unload, shutdown): send everything that is left, also while a
-        // regular flush is still out
-        private void FlushBuffer(bool force)
+        void FlushBuffer(bool force)
         {
-            if (_flushInFlight && !force) return;
+            if (flushBusy && !force) return;
             do
             {
-                if (_buffer.Count == 0) return;
-                int take = Math.Min(_buffer.Count, _config.FlushMaxBatch);
-                var batch = _buffer.GetRange(0, take);
-                _buffer.RemoveRange(0, take);
+                if (EventBuffer.Count == 0) return;
+                int take = Math.Min(EventBuffer.Count, config.FlushMaxBatch);
+                var batch = EventBuffer.GetRange(0, take);
+                EventBuffer.RemoveRange(0, take);
                 SendBatch(batch);
             } while (force);
         }
 
-        private void SendBatch(List<QueuedEvent> batch)
+        void SendBatch(List<QueuedEvent> batch)
         {
             string body = JsonConvert.SerializeObject(new Dictionary<string, object> { { "events", batch } });
-            _flushInFlight = true;
+            flushBusy = true;
             Post("/ingest", body, 15f, (code, _) =>
             {
-                _flushInFlight = false;
+                flushBusy = false;
                 if (code >= 200 && code < 300)
                 {
-                    _consecutiveFlushFailures = 0;
+                    flushFails = 0;
                     return;
                 }
 
-                _consecutiveFlushFailures++;
-                if (_buffer.Count + batch.Count <= MaxBufferedEvents)
-                {
-                    _buffer.InsertRange(0, batch);
-                }
+                flushFails++;
+                if (EventBuffer.Count + batch.Count <= MaxBufferedEvents)
+                    EventBuffer.InsertRange(0, batch);
                 else
                 {
-                    _droppedEvents += batch.Count;
-                    if (_consecutiveFlushFailures <= 3)
+                    dropped += batch.Count;
+                    if (flushFails <= 3)
                         PrintWarning($"Buffer overflow, dropping {batch.Count} events");
                 }
-                if (_consecutiveFlushFailures <= 3 || _consecutiveFlushFailures % 30 == 0)
-                    PrintWarning($"Ingest failed: HTTP {code}, {batch.Count} events queued again (fails: {_consecutiveFlushFailures})");
+                if (flushFails <= 3 || flushFails % 30 == 0)
+                    PrintWarning($"Ingest failed: HTTP {code}, {batch.Count} events queued again (fails: {flushFails})");
             });
         }
 
-        private void Post(string path, string body, float timeout, Action<int, string> done)
-        {
-            Send(RequestMethod.POST, path, body, timeout, done);
-        }
+        void Post(string path, string body, float timeout, Action<int, string> done) => Send(RequestMethod.POST, path, body, timeout, done);
 
-        // signs and sends, and makes sure the callback runs exactly once: also
-        // when Enqueue throws or oxide never answers (both seen in the wild).
-        // the in-flight flags rely on that
-        private void Send(RequestMethod method, string path, string body, float timeout, Action<int, string> done)
+        // callback runs exactly once
+        void Send(RequestMethod method, string path, string body, float timeout, Action<int, string> done)
         {
             bool answered = false;
             Action<int, string> finish = (code, response) =>
@@ -4472,7 +4138,7 @@ namespace Oxide.Plugins
                 catch (Exception ex) { WarnOnce("answer " + path, $"Handling the answer from {path} failed: {ex}"); }
             };
 
-            if (!_configured || string.IsNullOrEmpty(_config.ApiBaseUrl))
+            if (!configured || string.IsNullOrEmpty(config.ApiBaseUrl))
             {
                 finish(0, null);
                 return;
@@ -4483,8 +4149,8 @@ namespace Oxide.Plugins
             var headers = new Dictionary<string, string>();
             if (method == RequestMethod.POST) headers["Content-Type"] = "application/json";
             headers["X-SurvivalAdmins-Timestamp"] = timestamp;
-            headers["X-SurvivalAdmins-Server"] = _config.ServerCode;
-            headers["X-SurvivalAdmins-Signature"] = Sign(_config.SharedSecret, timestamp, _config.ServerCode, body);
+            headers["X-SurvivalAdmins-Server"] = config.ServerCode;
+            headers["X-SurvivalAdmins-Signature"] = Sign(config.SharedSecret, timestamp, config.ServerCode, body);
             headers["X-SurvivalAdmins-Plugin-Version"] = Version.ToString();
 
             try
@@ -4499,8 +4165,7 @@ namespace Oxide.Plugins
             timer.Once(timeout + 5f, () => finish(0, null));
         }
 
-        // HMAC-SHA256 over the UTF-8 bytes of timestamp + server code + body
-        private static string Sign(string secret, string timestamp, string serverCode, string body)
+        static string Sign(string secret, string timestamp, string serverCode, string body)
         {
             string head = timestamp + serverCode;
             int headLen = Encoding.UTF8.GetByteCount(head);
@@ -4516,28 +4181,24 @@ namespace Oxide.Plugins
             }
         }
 
-        // the same warning at most once a minute
-        private readonly Dictionary<string, float> _warnedAt = new Dictionary<string, float>();
+        readonly Dictionary<string, float> Warned = new Dictionary<string, float>();
 
-        private void WarnOnce(string key, string message)
+        void WarnOnce(string key, string message)
         {
             float now = UnityEngine.Time.realtimeSinceStartup;
             float last;
-            if (_warnedAt.TryGetValue(key, out last) && now - last < 60f) return;
-            _warnedAt[key] = now;
+            if (Warned.TryGetValue(key, out last) && now - last < 60f) return;
+            Warned[key] = now;
             PrintWarning(message);
         }
-
         #endregion
 
         #region Admin list + map info
+        // every 15s, sent on change (or every 10 min)
+        string adminSig; // null = not synced yet
+        DateTime adminSyncAt = DateTime.MinValue;
 
-        // owners and moderators are checked every 15 s and only sent when
-        // something changed (and every 10 min regardless)
-        private string _lastAdminSignature; // null = not synced yet
-        private DateTime _lastAdminSyncUtc = DateTime.MinValue;
-
-        private void SyncAdminList(bool force)
+        void SyncAdminList(bool force)
         {
             var admins = new List<Dictionary<string, string>>();
             var sig = new StringBuilder();
@@ -4555,30 +4216,27 @@ namespace Oxide.Plugins
             }
 
             string signature = sig.ToString();
-            bool changed = signature != _lastAdminSignature;
-            bool stale = (DateTime.UtcNow - _lastAdminSyncUtc).TotalMinutes >= 10;
+            bool changed = signature != adminSig;
+            bool stale = (DateTime.UtcNow - adminSyncAt).TotalMinutes >= 10;
             if (!force && !changed && !stale) return;
 
-            _lastAdminSignature = signature;
-            _lastAdminSyncUtc = DateTime.UtcNow;
+            adminSig = signature;
+            adminSyncAt = DateTime.UtcNow;
             bool logIt = force || changed;
 
             Post("/admin-list", JsonConvert.SerializeObject(new Dictionary<string, object> { { "admins", admins } }), 10f, (code, _) =>
             {
                 if (code < 200 || code >= 300)
                 {
-                    // forget the signature so the next tick tries again
-                    _lastAdminSignature = null;
+                    adminSig = null;
                     PrintWarning($"Admin list sync failed: HTTP {code}");
                 }
                 else if (logIt)
-                {
                     Puts($"Synced {admins.Count} admins.");
-                }
             });
         }
 
-        private void AddAdminEntry(List<Dictionary<string, string>> list, StringBuilder sig, ServerUsers.User u, string role)
+        void AddAdminEntry(List<Dictionary<string, string>> list, StringBuilder sig, ServerUsers.User u, string role)
         {
             if (u == null) return;
             string name = ResolveName(u.steamid);
@@ -4592,7 +4250,7 @@ namespace Oxide.Plugins
             sig.Append(role).Append(':').Append(u.steamid).Append(':').Append(name).Append(';');
         }
 
-        private void SyncMapInfo()
+        void SyncMapInfo()
         {
             string seed = World.Seed.ToString();
             int size = (int)World.Size;
@@ -4603,43 +4261,31 @@ namespace Oxide.Plugins
                 else Puts($"Map info synced (seed {seed}, size {size}).");
             });
         }
-
         #endregion
 
         #region Map render + upload
+        // Map render - rustmaps doesn't do maps under 6000
 
-        // our own map picture from the terrain data (height, splat, biome,
-        // topology, water and a cheap hillshade), because rustmaps doesn't do
-        // maps under 6000 m. spread over frames with a time budget per frame.
-        // the last successful upload is remembered per save file in
-        // data/SurvivalAdminsMap.json, so only a new save (wipe), another
-        // resolution or another server_code renders again. sa.rendermap forces it
+        const string MapDataFile = "SurvivalAdminsMap";
+        bool rendering;
 
-        private const string MapDataFile = "SurvivalAdminsMap";
-        private bool _mapRenderRunning;
+        string MapFingerprint() => ComputeWipeId() + ":" + Mathf.Clamp(config.MapRenderResolution, 256, 8192) + ":" + config.ServerCode;
 
-        private string MapFingerprint()
+        void ScheduleMapRender()
         {
-            return ComputeWipeId() + ":" + Mathf.Clamp(_config.MapRenderResolution, 256, 8192) + ":" + _config.ServerCode;
-        }
-
-        private void ScheduleMapRender()
-        {
-            if (!_config.MapRenderEnabled) return;
-            // a moment for the terrain to be fully there
+            if (!config.MapRenderEnabled) return;
             timer.Once(5f, () => StartMapRender(false));
         }
 
-        // server console / rcon only
         [ConsoleCommand("sa.rendermap")]
-        private void CcRenderMap(ConsoleSystem.Arg arg)
+        void CcRenderMap(ConsoleSystem.Arg arg)
         {
             if (arg?.Connection != null) return;
             Puts("Map render requested by hand.");
             StartMapRender(true);
         }
 
-        private void StartMapRender(bool force)
+        void StartMapRender(bool force)
         {
             if (!force)
             {
@@ -4652,7 +4298,7 @@ namespace Oxide.Plugins
                     return;
                 }
             }
-            if (_mapRenderRunning)
+            if (rendering)
             {
                 Puts("A map render is already running.");
                 return;
@@ -4662,22 +4308,22 @@ namespace Oxide.Plugins
                 PrintWarning("Terrain is not ready, skipping the map render.");
                 return;
             }
-            _mapRenderRunning = true;
+            rendering = true;
             try
             {
                 ServerMgr.Instance.StartCoroutine(RenderMapCoroutine());
             }
             catch (Exception ex)
             {
-                _mapRenderRunning = false;
+                rendering = false;
                 PrintWarning($"Could not start the map render: {ex.Message}");
             }
         }
 
-        private IEnumerator RenderMapCoroutine()
+        IEnumerator RenderMapCoroutine()
         {
-            int res = Mathf.Clamp(_config.MapRenderResolution, 256, 8192);
-            float budgetMs = Mathf.Clamp(_config.MapRenderMsPerFrame, 1f, 50f);
+            int res = Mathf.Clamp(config.MapRenderResolution, 256, 8192);
+            float budgetMs = Mathf.Clamp(config.MapRenderMsPerFrame, 1f, 50f);
             long budgetTicks = (long)(budgetMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
             float worldSize = TerrainMeta.Size.x;
 
@@ -4691,19 +4337,17 @@ namespace Oxide.Plugins
             catch (Exception ex)
             {
                 PrintWarning($"Could not create the map texture: {ex.Message}");
-                _mapRenderRunning = false;
+                rendering = false;
                 yield break;
             }
 
-            // one row at a time instead of the whole picture as one array
-            // (37 MB of garbage at 3072 px)
             var row = new Color32[res];
             var t0 = DateTime.UtcNow;
             var frame = System.Diagnostics.Stopwatch.StartNew();
 
             for (int py = 0; py < res; py++)
             {
-                // flip z so north (max z) ends up at the top
+                // north at the top
                 float fz = 0.5f - (py / (float)(res - 1));
                 float worldZ = fz * worldSize;
 
@@ -4717,14 +4361,13 @@ namespace Oxide.Plugins
                     catch { c = new Color32(20, 20, 24, 255); }
                     row[px] = c;
 
-                    // a full row can already take several ms, so check every 256 px
                     if ((px & 255) == 255 && frame.ElapsedTicks >= budgetTicks)
                     {
                         yield return null;
-                        if (_unloading)
+                        if (unloading)
                         {
                             try { UnityEngine.Object.Destroy(tex); } catch { }
-                            _mapRenderRunning = false;
+                            rendering = false;
                             yield break;
                         }
                         frame.Reset();
@@ -4732,7 +4375,6 @@ namespace Oxide.Plugins
                     }
                 }
 
-                // the texture starts bottom left, our py = 0 is the top row
                 try
                 {
                     tex.SetPixels32(0, res - 1 - py, res, 1, row);
@@ -4741,7 +4383,7 @@ namespace Oxide.Plugins
                 {
                     PrintWarning($"Could not write map row {py}: {ex.Message}");
                     try { UnityEngine.Object.Destroy(tex); } catch { }
-                    _mapRenderRunning = false;
+                    rendering = false;
                     yield break;
                 }
             }
@@ -4761,23 +4403,23 @@ namespace Oxide.Plugins
             if (png == null || png.Length == 0)
             {
                 PrintWarning("The map render produced no image.");
-                _mapRenderRunning = false;
+                rendering = false;
                 yield break;
             }
 
             Puts($"Map rendered in {(DateTime.UtcNow - t0).TotalSeconds:0.0}s ({png.Length / 1024}KB), uploading...");
             UploadMapPng(png);
-            _mapRenderRunning = false;
+            rendering = false;
         }
 
-        private Color32 SampleTerrain(float worldX, float worldZ)
+        Color32 SampleTerrain(float worldX, float worldZ)
         {
             var pos = new Vector3(worldX, 0f, worldZ);
 
             float ground = TerrainMeta.HeightMap.GetHeight(pos);
             float water = TerrainMeta.WaterMap != null ? TerrainMeta.WaterMap.GetHeight(pos) : 0f;
 
-            // water: shallow teal, deep dark blue
+            // water
             float seaLevel = 0f;
             bool isOcean = ground < seaLevel - 0.2f && water < ground + 0.5f;
             if (water > ground + 0.5f || isOcean)
@@ -4789,7 +4431,7 @@ namespace Oxide.Plugins
 
             Color col = ApplyBiomeTint(pos, SplatColour(pos));
 
-            // roads, rails and rivers from the topology
+            // roads, rails, rivers
             int topo = 0;
             try { topo = TerrainMeta.TopologyMap.GetTopology(pos); } catch { }
             if ((topo & (int)TerrainTopology.Enum.Road) != 0 || (topo & (int)TerrainTopology.Enum.Rail) != 0)
@@ -4797,7 +4439,7 @@ namespace Oxide.Plugins
             else if ((topo & (int)TerrainTopology.Enum.River) != 0)
                 col = Color.Lerp(col, new Color(0.18f, 0.47f, 0.59f), 0.6f);
 
-            // simple hillshade from the slope, light from the north west
+            // hillshade
             const float e = 4f;
             float hx = TerrainMeta.HeightMap.GetHeight(new Vector3(worldX + e, 0f, worldZ)) -
                        TerrainMeta.HeightMap.GetHeight(new Vector3(worldX - e, 0f, worldZ));
@@ -4810,7 +4452,7 @@ namespace Oxide.Plugins
             return col;
         }
 
-        private Color SplatColour(Vector3 pos)
+        Color SplatColour(Vector3 pos)
         {
             int splat = 0;
             try { splat = TerrainMeta.SplatMap.GetSplatMaxType(pos); } catch { }
@@ -4826,7 +4468,7 @@ namespace Oxide.Plugins
             return new Color(0.35f, 0.44f, 0.24f);
         }
 
-        private Color ApplyBiomeTint(Vector3 pos, Color c)
+        Color ApplyBiomeTint(Vector3 pos, Color c)
         {
             int biome = 0;
             try { biome = TerrainMeta.BiomeMap.GetBiomeMaxType(pos); } catch { }
@@ -4834,10 +4476,10 @@ namespace Oxide.Plugins
             if ((biome & (int)TerrainBiome.Enum.Arctic) != 0) return Color.Lerp(c, new Color(0.92f, 0.94f, 0.97f), 0.55f);
             if ((biome & (int)TerrainBiome.Enum.Tundra) != 0) return Color.Lerp(c, new Color(0.55f, 0.60f, 0.45f), 0.35f);
             if ((biome & (int)TerrainBiome.Enum.Arid) != 0)   return Color.Lerp(c, new Color(0.80f, 0.70f, 0.42f), 0.35f);
-            return c; // temperate stays as it is
+            return c;
         }
 
-        private void UploadMapPng(byte[] png)
+        void UploadMapPng(byte[] png)
         {
             string b64;
             try { b64 = Convert.ToBase64String(png); }
@@ -4847,14 +4489,12 @@ namespace Oxide.Plugins
                 return;
             }
 
-            // the same json JsonConvert would write, built in one go: base64 needs
-            // no escaping, and the serializer would copy a 10+ MB string a few
-            // times on its way through
+            // built by hand, png can be 10+ MB
             string payload = string.Concat(
                 "{\"png_base64\":\"", b64,
                 "\",\"seed\":\"", World.Seed.ToString(),
                 "\",\"size\":", ((int)World.Size).ToString(),
-                ",\"resolution\":", Mathf.Clamp(_config.MapRenderResolution, 256, 8192).ToString(),
+                ",\"resolution\":", Mathf.Clamp(config.MapRenderResolution, 256, 8192).ToString(),
                 "}");
             b64 = null;
             string fingerprint = MapFingerprint();
@@ -4871,59 +4511,43 @@ namespace Oxide.Plugins
                 catch (Exception ex) { PrintWarning($"Could not save the map mark: {ex.Message}"); }
             });
         }
-
         #endregion
 
         #region Wipe detection
+        // wipe fingerprint: seed, size, save time
+        const string WipeDataFile = "SurvivalAdminsWipe";
+        bool newSave;
+        DateTime wipeTime;
 
-        // the map fingerprint (seed, size, creation time of the save file) is kept
-        // in data/SurvivalAdminsWipe.json. on boot it is compared with the live
-        // values, a mismatch means the server was wiped while we were offline.
-        // server_wipe goes out once, then the new values become the baseline
-        private const string WipeDataFile = "SurvivalAdminsWipe";
-        private bool _newSaveThisBoot;
-        // save creation time of the current wipe as first recorded. on a fresh map
-        // Rust has it with fractions of a second, after a restart it is read back
-        // from the save file in whole seconds, so the raw value changes on the
-        // first restart after every wipe. starter kit and map mark use this one
-        private DateTime _wipeSaveTime;
+        // 10 min tolerance
+        static bool SameSaveTime(DateTime a, DateTime b) => Math.Abs((a.ToUniversalTime() - b.ToUniversalTime()).TotalMinutes) < 10;
 
-        // same wipe if the save times are less than 10 min apart (a real wipe
-        // also changes the seed, or is days later)
-        private static bool SameSaveTime(DateTime a, DateTime b)
+        void OnNewSave(string filename)
         {
-            return Math.Abs((a.ToUniversalTime() - b.ToUniversalTime()).TotalMinutes) < 10;
-        }
-
-        // fires during startup on a fresh save, before OnServerInitialized
-        private void OnNewSave(string filename)
-        {
-            _newSaveThisBoot = true;
+            newSave = true;
             Puts("OnNewSave fired, fresh map this boot.");
         }
 
-        private void CheckWipe()
+        void CheckWipe()
         {
             try
             {
                 uint seed = World.Seed;
                 uint size = World.Size;
                 DateTime saveCreated = SaveRestore.SaveCreatedTime;
-                _wipeSaveTime = saveCreated;
+                wipeTime = saveCreated;
 
                 WipeFingerprint stored = null;
                 try { stored = Interface.Oxide.DataFileSystem.ReadObject<WipeFingerprint>(WipeDataFile); }
                 catch { }
 
-                // a missing file comes back as a default object: no baseline yet
                 bool hasStored = stored != null && stored.SaveCreatedUtc != default(DateTime);
                 var current = new WipeFingerprint { Seed = seed, Size = size, SaveCreatedUtc = saveCreated };
 
                 if (!hasStored)
                 {
                     Interface.Oxide.DataFileSystem.WriteObject(WipeDataFile, current);
-                    // a fresh install that happens to land on a wipe boot still reports it
-                    if (_newSaveThisBoot) SendWipeEvent("map", seed, size, null, true);
+                    if (newSave) SendWipeEvent("map", seed, size, null, true);
                     else Puts($"Wipe baseline recorded (seed {seed}, size {size}).");
                     return;
                 }
@@ -4931,14 +4555,13 @@ namespace Oxide.Plugins
                 bool seedChanged = stored.Seed != seed;
                 bool sizeChanged = stored.Size != size;
                 bool saveChanged = !SameSaveTime(stored.SaveCreatedUtc, saveCreated);
-                if (!seedChanged && !sizeChanged && !saveChanged && !_newSaveThisBoot)
+                if (!seedChanged && !sizeChanged && !saveChanged && !newSave)
                 {
-                    _wipeSaveTime = stored.SaveCreatedUtc;   // keep the first recorded value
+                    wipeTime = stored.SaveCreatedUtc; // keep first value
                     return;
                 }
 
-                SendWipeEvent(seedChanged ? "map_seed" : "map", seed, size, stored, _newSaveThisBoot);
-                // new baseline, so the next reload doesn't report the same wipe
+                SendWipeEvent(seedChanged ? "map_seed" : "map", seed, size, stored, newSave);
                 Interface.Oxide.DataFileSystem.WriteObject(WipeDataFile, current);
             }
             catch (Exception ex)
@@ -4947,7 +4570,7 @@ namespace Oxide.Plugins
             }
         }
 
-        private void SendWipeEvent(string wipeType, uint seed, uint size, WipeFingerprint prev, bool fromNewSaveHook)
+        void SendWipeEvent(string wipeType, uint seed, uint size, WipeFingerprint prev, bool fromNewSaveHook)
         {
             var data = new Dictionary<string, object>
             {
@@ -4966,52 +4589,44 @@ namespace Oxide.Plugins
 
             EnqueueEvent("server_wipe", "server", null, null, null, data);
             Puts($"Wipe detected (type {wipeType}, seed {seed}, size {size}), event queued.");
-            // right away instead of waiting for the next flush
             try { FlushBuffer(false); }
             catch { /* the flush timer sends it */ }
         }
-
         #endregion
 
         #region Starter kit (PRO)
+        // starter kit, once per wipe
+        const string KitDataFile = "SurvivalAdminsKitGranted";
+        StarterKitConfig kitCfg;
+        string wipeId = "";
+        readonly HashSet<ulong> KitGiven = new HashSet<ulong>();
+        readonly HashSet<ulong> KitPending = new HashSet<ulong>();
 
-        // config comes with every command poll. every player gets the kit once per
-        // wipe, after his first spawn. who got it is kept in
-        // data/SurvivalAdminsKitGranted.json under the current wipe id and starts
-        // over by itself on a new wipe
-        private const string KitDataFile = "SurvivalAdminsKitGranted";
-        private StarterKitConfig _kitConfig;
-        private string _currentWipeId = "";
-        private readonly HashSet<ulong> _kitGranted = new HashSet<ulong>();
-        // waiting for the delayed grant, so respawn and wake up don't stack timers
-        private readonly HashSet<ulong> _kitScheduled = new HashSet<ulong>();
-
-        // seed:size:save ticks. a change means everyone can get the kit again
-        private string ComputeWipeId()
+        string ComputeWipeId()
         {
             return string.Format(CultureInfo.InvariantCulture, "{0}:{1}:{2}",
                 World.Seed, World.Size,
-                (_wipeSaveTime != default(DateTime) ? _wipeSaveTime : SaveRestore.SaveCreatedTime).ToUniversalTime().Ticks);
+                (wipeTime != default(DateTime) ? wipeTime : SaveRestore.SaveCreatedTime).ToUniversalTime().Ticks);
         }
 
-        private void LoadKitGranted()
+        void LoadKitGranted()
         {
             try
             {
-                _currentWipeId = ComputeWipeId();
+                wipeId = ComputeWipeId();
                 KitGrantedFile stored = null;
                 try { stored = Interface.Oxide.DataFileSystem.ReadObject<KitGrantedFile>(KitDataFile); }
                 catch { }
 
-                _kitGranted.Clear();
-                if (stored == null || stored.WipeId != _currentWipeId)
+                KitGiven.Clear();
+                if (stored == null || stored.WipeId != wipeId)
                 {
                     SaveKitGranted();
                     Puts("Starter kit grants reset for a new wipe.");
                     return;
                 }
-                LoadIds(_kitGranted, stored.Granted);
-                Puts($"Loaded {_kitGranted.Count} starter kit grant(s) for this wipe.");
+                LoadIds(KitGiven, stored.Granted);
+                Puts($"Loaded {KitGiven.Count} starter kit grant(s) for this wipe.");
             }
             catch (Exception ex)
             {
@@ -5019,48 +4634,43 @@ namespace Oxide.Plugins
             }
         }
 
-        private void SaveKitGranted()
+        void SaveKitGranted()
         {
-            try { Interface.Oxide.DataFileSystem.WriteObject(KitDataFile, new KitGrantedFile { WipeId = _currentWipeId, Granted = IdStrings(_kitGranted) }); }
+            try { Interface.Oxide.DataFileSystem.WriteObject(KitDataFile, new KitGrantedFile { WipeId = wipeId, Granted = IdStrings(KitGiven) }); }
             catch (Exception ex) { PrintWarning($"Could not save the starter kit list: {ex.Message}"); }
         }
 
-        // still 2 s later: the respawn hooks fire before the default loadout is
-        // written, and items added right then vanish again
-        private void ScheduleStarterKit(BasePlayer player)
+        // 2s later or rust overwrites the loadout
+        void ScheduleStarterKit(BasePlayer player)
         {
-            if (player == null || _kitConfig == null || !_kitConfig.Enabled) return;
-            if (_kitGranted.Contains(player.userID) || !_kitScheduled.Add(player.userID)) return;
+            if (player == null || kitCfg == null || !kitCfg.Enabled) return;
+            if (KitGiven.Contains(player.userID) || !KitPending.Add(player.userID)) return;
 
             var pid = player.userID;
             timer.Once(2.0f, () =>
             {
-                _kitScheduled.Remove(pid);
+                KitPending.Remove(pid);
                 var p = BasePlayer.FindByID(pid);
                 if (p != null && p.IsConnected && !p.IsDead() && !p.IsSleeping()) TryGrantStarterKit(p);
             });
         }
 
-        // the config may arrive after players joined this boot
-        private void GrantKitToOnline()
+        void GrantKitToOnline()
         {
-            if (_kitConfig == null || !_kitConfig.Enabled) return;
+            if (kitCfg == null || !kitCfg.Enabled) return;
             foreach (var p in BasePlayer.activePlayerList)
                 if (p != null) TryGrantStarterKit(p);
         }
 
-        private void TryGrantStarterKit(BasePlayer player)
+        void TryGrantStarterKit(BasePlayer player)
         {
-            // cheapest checks first, this runs for everyone online on every poll
-            if (player == null || _kitConfig == null || !_kitConfig.Enabled) return;
-            if (_kitGranted.Contains(player.userID)) return;
-            if (_kitConfig.Items == null || _kitConfig.Items.Count == 0) return;
-            // dead = on the respawn screen, sleeping = the inventory may be rebuilt
-            // on wake up. the respawn and wake hooks come back for them
+            if (player == null || kitCfg == null || !kitCfg.Enabled) return;
+            if (KitGiven.Contains(player.userID)) return;
+            if (kitCfg.Items == null || kitCfg.Items.Count == 0) return;
             if (!player.IsConnected || player.IsDead() || player.IsSleeping()) return;
 
             int given = 0;
-            foreach (var ki in _kitConfig.Items)
+            foreach (var ki in kitCfg.Items)
             {
                 if (ki == null || string.IsNullOrEmpty(ki.Shortname)) continue;
                 var def = ItemManager.FindItemDefinition(ki.Shortname);
@@ -5072,57 +4682,48 @@ namespace Oxide.Plugins
                 var item = ItemManager.Create(def, ki.Amount > 0 ? ki.Amount : 1, ki.Skin);
                 if (item == null) continue;
 
-                // main, then belt, then at his feet
                 if (!item.MoveToContainer(player.inventory.containerMain) && !item.MoveToContainer(player.inventory.containerBelt))
                     item.Drop(player.GetDropPosition(), player.GetDropVelocity());
                 given++;
             }
 
-            // marked even if nothing resolved, so a broken kit isn't retried on
-            // every poll for everyone online
-            _kitGranted.Add(player.userID);
+            // mark anyway
+            KitGiven.Add(player.userID);
             SaveKitGranted();
 
             if (given > 0)
                 player.ChatMessage("<color=#a78bfa>[SurvivalAdmins]</color> You have received your <color=#4ade80>Starter-Kit</color>. Good luck!");
         }
-
         #endregion
 
         #region Commands from the dashboard
+        bool pollBusy;
 
-        private bool _commandPollInFlight;
+        string lastPoll;
+        bool lastPollHadCmds;
 
-        // the last poll answer. the same text without commands in it means
-        // nothing changed, no need to parse it again
-        private string _lastPollBody;
-        private bool _lastPollHadCommands;
-
-        // commands we already ran, with the time and how they ended. if the
-        // confirmation gets lost the backend sends them again, then they are
-        // only confirmed, not run twice
-        private struct DoneCommand
+        // already ran commands, so a lost confirm doesn't run them twice
+        struct DoneCommand
         {
             public DateTime At;
             public bool Failed;
         }
 
-        private readonly Dictionary<string, DoneCommand> _doneCommands = new Dictionary<string, DoneCommand>();
+        readonly Dictionary<string, DoneCommand> DoneCmds = new Dictionary<string, DoneCommand>();
 
-        private enum CmdResult { Done, Failed, Waiting }
+        enum CmdResult { Done, Failed, Waiting }
 
-        // commands that threw: id, attempts. they stay pending and are tried
-        // again on the next poll, after the third failure they are given up
-        private readonly Dictionary<string, int> _failedCommands = new Dictionary<string, int>();
-        private const int MaxCommandAttempts = 3;
+        // id, attempts
+        readonly Dictionary<string, int> FailedCmds = new Dictionary<string, int>();
+        const int MaxCommandAttempts = 3;
 
-        private void PollPendingCommands()
+        void PollPendingCommands()
         {
-            if (_commandPollInFlight) return;
-            _commandPollInFlight = true;
+            if (pollBusy) return;
+            pollBusy = true;
             Send(RequestMethod.GET, "/pending-commands", "", 5f, (code, response) =>
             {
-                _commandPollInFlight = false;
+                pollBusy = false;
                 if (code < 200 || code >= 300)
                 {
                     if (code != 0) PrintWarning($"Command poll failed: HTTP {code}");
@@ -5130,10 +4731,8 @@ namespace Oxide.Plugins
                 }
                 if (string.IsNullOrEmpty(response)) return;
 
-                // every 2 s, and almost always the same text. an answer with
-                // commands is always parsed: a hard warn stays in it until it's
-                // acknowledged and has to show again after a reconnect
-                if (!_lastPollHadCommands && response == _lastPollBody)
+                // same body, nothing to do
+                if (!lastPollHadCmds && response == lastPoll)
                 {
                     GrantKitToOnline();
                     return;
@@ -5146,24 +4745,23 @@ namespace Oxide.Plugins
                     PrintWarning($"Could not read the command poll: {ex.Message}");
                     return;
                 }
-                _lastPollBody = response;
-                _lastPollHadCommands = data?.Commands != null && data.Commands.Count > 0;
+                lastPoll = response;
+                lastPollHadCmds = data?.Commands != null && data.Commands.Count > 0;
                 if (data == null) return;
 
-                _welcomeConfig = data.Welcome;
-                _discordGate = data.DiscordGate;
+                welcomeCfg = data.Welcome;
+                gateCfg = data.DiscordGate;
                 CheckForPluginUpdate(data.LatestPluginVersion);
-                // PRO, and a backend that knows the anticheat category
-                SetAnticheat(data.Anticheat && _config.Categories.Anticheat);
-                SetOriginItems(_config.Categories.Loot ? data.OriginItems : null);
-                _kitConfig = data.StarterKit;
+                SetAnticheat(data.Anticheat && config.Categories.Anticheat);
+                SetOriginItems(config.Categories.Loot ? data.OriginItems : null);
+                kitCfg = data.StarterKit;
                 GrantKitToOnline();
 
-                if (_lastPollHadCommands) RunCommands(data.Commands);
+                if (lastPollHadCmds) RunCommands(data.Commands);
             });
         }
 
-        private void RunCommands(List<PendingCommand> commands)
+        void RunCommands(List<PendingCommand> commands)
         {
             var done = new List<string>();
             var failed = new List<string>();
@@ -5171,7 +4769,7 @@ namespace Oxide.Plugins
             {
                 if (cmd == null) continue;
                 DoneCommand before;
-                if (cmd.Id != null && _doneCommands.TryGetValue(cmd.Id, out before))
+                if (cmd.Id != null && DoneCmds.TryGetValue(cmd.Id, out before))
                 {
                     (before.Failed ? failed : done).Add(cmd.Id);
                     continue;
@@ -5184,14 +4782,12 @@ namespace Oxide.Plugins
                 }
                 catch (Exception ex)
                 {
-                    // the rest of the batch still runs and gets confirmed, so
-                    // nothing else is repeated. this one is retried a few times
                     int attempts;
-                    _failedCommands.TryGetValue(cmd.Id ?? "", out attempts);
+                    FailedCmds.TryGetValue(cmd.Id ?? "", out attempts);
                     attempts++;
                     bool givenUp = attempts >= MaxCommandAttempts;
-                    if (givenUp) _failedCommands.Remove(cmd.Id ?? "");
-                    else _failedCommands[cmd.Id ?? ""] = attempts;
+                    if (givenUp) FailedCmds.Remove(cmd.Id ?? "");
+                    else FailedCmds[cmd.Id ?? ""] = attempts;
                     PrintWarning($"Command {cmd.Command} ({cmd.Id}) failed, attempt {attempts} of {MaxCommandAttempts}" +
                                  (givenUp ? ", given up" : "") + $": {ex.Message}");
                     result = givenUp ? CmdResult.Failed : CmdResult.Waiting;
@@ -5203,22 +4799,21 @@ namespace Oxide.Plugins
             ConfirmCommands(failed, null, true);
         }
 
-        // failed: the dashboard shows the command as failed instead of done
-        private void ConfirmCommands(List<string> ids, string label, bool failed = false)
+        void ConfirmCommands(List<string> ids, string label, bool failed = false)
         {
             if (ids.Count == 0) return;
             var now = DateTime.UtcNow;
             foreach (var id in ids)
             {
                 if (id == null) continue;
-                _doneCommands[id] = new DoneCommand { At = now, Failed = failed };
-                _failedCommands.Remove(id);
+                DoneCmds[id] = new DoneCommand { At = now, Failed = failed };
+                FailedCmds.Remove(id);
             }
-            if (_doneCommands.Count > 200)
+            if (DoneCmds.Count > 200)
             {
                 var cutoff = now.AddMinutes(-15);
-                foreach (var k in _doneCommands.Where(kv => kv.Value.At < cutoff).Select(kv => kv.Key).ToList())
-                    _doneCommands.Remove(k);
+                foreach (var k in DoneCmds.Where(kv => kv.Value.At < cutoff).Select(kv => kv.Key).ToList())
+                    DoneCmds.Remove(k);
             }
 
             string what = (label ?? $"{ids.Count} command(s)") + (failed ? " (status failed)" : "");
@@ -5234,10 +4829,7 @@ namespace Oxide.Plugins
             });
         }
 
-        // Done / Failed: confirm it now. Waiting: a hard warn or a welcome test
-        // confirms from its button, a hard warn for someone who is offline
-        // waits until he is back
-        private CmdResult ExecuteCommand(PendingCommand cmd)
+        CmdResult ExecuteCommand(PendingCommand cmd)
         {
             ulong target;
             bool hasTarget = ulong.TryParse(cmd.Target, out target);
@@ -5263,19 +4855,17 @@ namespace Oxide.Plugins
                     if (!hasTarget) return Invalid(cmd);
                     reason = string.IsNullOrEmpty(reason) ? "Banned by admin" : reason;
                     online?.Kick(reason);
-                    _suppressBanReport.Add(target);
+                    SkipBanReport.Add(target);
                     try
                     {
-                        // a time ban carries its end, so rust lets the player back
-                        // in by itself. -1 = permanent. the backend also sends an
-                        // unban when it ends, in case this server was down then
+                        // -1 = permanent
                         long expiry = cmd.Duration > 0 ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() + cmd.Duration : -1L;
                         ServerUsers.Set(target, ServerUsers.UserGroup.Banned, cmd.TargetName ?? "", reason, expiry);
                         ServerUsers.Save();
                     }
                     finally
                     {
-                        _suppressBanReport.Remove(target);
+                        SkipBanReport.Remove(target);
                     }
                     Puts($"Banned {cmd.Target} ({reason}, duration {cmd.Duration}s)");
                     return CmdResult.Done;
@@ -5329,16 +4919,16 @@ namespace Oxide.Plugins
 
                 case "hard_warn":
                     if (!hasTarget) return Invalid(cmd);
-                    // offline: stays pending, the next poll after he is back shows it
+                    // offline - next poll
                     if (online == null) return CmdResult.Waiting;
                     string shown;
-                    if (_hardWarnCommandIds.TryGetValue(online.userID, out shown) && shown == cmd.Id) return CmdResult.Waiting;
+                    if (HardWarns.TryGetValue(online.userID, out shown) && shown == cmd.Id) return CmdResult.Waiting;
                     ShowHardWarnModal(online, reason ?? "Warning", cmd.Id);
                     return CmdResult.Waiting;
 
                 case "chat_mute":
                     if (!hasTarget) return Invalid(cmd);
-                    _activeMutes[target] = new MuteEntry
+                    MuteList[target] = new MuteEntry
                     {
                         Reason = reason ?? "",
                         ExpiresAtUtc = cmd.Duration > 0 ? (DateTime?)DateTime.UtcNow.AddSeconds(cmd.Duration) : null
@@ -5350,7 +4940,7 @@ namespace Oxide.Plugins
 
                 case "chat_unmute":
                     if (!hasTarget) return Invalid(cmd);
-                    bool wasMuted = _activeMutes.Remove(target);
+                    bool wasMuted = MuteList.Remove(target);
                     if (wasMuted) SaveMutes();
                     if (online != null) SendUnmuteNotice(online);
                     Puts($"Chat unmuted {cmd.Target} (was muted: {wasMuted})");
@@ -5364,10 +4954,9 @@ namespace Oxide.Plugins
                         return CmdResult.Done;
                     }
                     string testId;
-                    if (_welcomeActive.Contains(online.userID) && _welcomeTestIds.TryGetValue(online.userID, out testId) && testId == cmd.Id)
+                    if (WelcomeOpen.Contains(online.userID) && WelcomeTests.TryGetValue(online.userID, out testId) && testId == cmd.Id)
                         return CmdResult.Waiting;
-                    // the cached config, or a stand-in if no poll delivered one yet
-                    ShowWelcomeScreen(online, _welcomeConfig ?? new WelcomeConfig
+                    ShowWelcomeScreen(online, welcomeCfg ?? new WelcomeConfig
                     {
                         Enabled = true,
                         Title = "Welcome to the server",
@@ -5377,23 +4966,20 @@ namespace Oxide.Plugins
                     return CmdResult.Waiting;
 
                 default:
-                    // the backend only sends the types above. anything else is
-                    // not run (the web console goes over RCON, not through here)
                     PrintWarning($"Unknown command type {cmd.Command} ({cmd.Id}), not run");
                     return CmdResult.Failed;
             }
         }
 
-        private CmdResult Invalid(PendingCommand cmd)
+        CmdResult Invalid(PendingCommand cmd)
         {
             PrintWarning($"{cmd.Command}: invalid steam id {cmd.Target}");
             return CmdResult.Failed;
         }
 
-        // Remove can fire OnUserUnbanned, which the dashboard already knows about
-        private void RemoveServerUser(ulong steamId)
+        void RemoveServerUser(ulong steamId)
         {
-            _suppressUnbanReport.Add(steamId);
+            SkipUnbanReport.Add(steamId);
             try
             {
                 ServerUsers.Remove(steamId);
@@ -5401,13 +4987,12 @@ namespace Oxide.Plugins
             }
             finally
             {
-                _suppressUnbanReport.Remove(steamId);
+                SkipUnbanReport.Remove(steamId);
             }
         }
 
-        // ended time bans stay in users.cfg until someone removes them. the
-        // backend knows about the end already, so no console unban report
-        private void SweepExpiredBans()
+        // remove expired time bans
+        void SweepExpiredBans()
         {
             List<ulong> ended = null;
             foreach (var u in ServerUsers.GetAll(ServerUsers.UserGroup.Banned))
@@ -5424,8 +5009,8 @@ namespace Oxide.Plugins
             }
         }
 
-        // users.cfg has one entry per player, granting a role would quietly lift a ban
-        private void GrantRole(ulong steamId, bool owner, string fallbackName)
+        // ban would get lost
+        void GrantRole(ulong steamId, bool owner, string fallbackName)
         {
             var existing = ServerUsers.Get(steamId);
             if (existing != null && existing.group == ServerUsers.UserGroup.Banned)
@@ -5440,7 +5025,6 @@ namespace Oxide.Plugins
                 name, "Granted via SurvivalAdmins dashboard");
             ServerUsers.Save();
 
-            // online: right away, otherwise on the next join
             var p = BasePlayer.FindByID(steamId);
             if (p != null && p.IsConnected && p.net != null && p.net.connection != null)
             {
@@ -5454,7 +5038,7 @@ namespace Oxide.Plugins
             Puts($"Granted {(owner ? "owner" : "moderator")} rights to {name} ({steamId})");
         }
 
-        private void RemoveRole(ulong steamId)
+        void RemoveRole(ulong steamId)
         {
             var entry = ServerUsers.Get(steamId);
             if (entry == null || (entry.group != ServerUsers.UserGroup.Owner && entry.group != ServerUsers.UserGroup.Moderator))
@@ -5466,7 +5050,6 @@ namespace Oxide.Plugins
             string oldRole = entry.group == ServerUsers.UserGroup.Owner ? "owner" : "moderator";
             RemoveServerUser(steamId);
 
-            // online: take the rights away now, not on his next reconnect
             var p = BasePlayer.FindByID(steamId);
             if (p != null && p.IsConnected && p.net != null && p.net.connection != null)
             {
@@ -5476,24 +5059,20 @@ namespace Oxide.Plugins
             }
             Puts($"Removed {oldRole} rights from {steamId}");
         }
-
         #endregion
 
         #region Chat mutes
+        // steam id, mute
+        readonly Dictionary<ulong, MuteEntry> MuteList = new Dictionary<ulong, MuteEntry>();
+        const string MuteDataFile = "SurvivalAdminsMutes";
 
-        // steam id, mute. no expiry = permanent. the data file is the truth
-        // between reloads, the backend sync is only best effort
-        private readonly Dictionary<ulong, MuteEntry> _activeMutes = new Dictionary<ulong, MuteEntry>();
-        private const string MuteDataFile = "SurvivalAdminsMutes";
-
-        // expired entries no longer count, the sweep removes them later
-        private bool IsChatMuted(ulong steamId)
+        bool IsChatMuted(ulong steamId)
         {
             MuteEntry m;
-            return _activeMutes.TryGetValue(steamId, out m) && !(m.ExpiresAtUtc.HasValue && m.ExpiresAtUtc.Value <= DateTime.UtcNow);
+            return MuteList.TryGetValue(steamId, out m) && !(m.ExpiresAtUtc.HasValue && m.ExpiresAtUtc.Value <= DateTime.UtcNow);
         }
 
-        private static string FormatMuteRemaining(MuteEntry m)
+        static string FormatMuteRemaining(MuteEntry m)
         {
             if (m == null || !m.ExpiresAtUtc.HasValue) return "permanently";
             var diff = m.ExpiresAtUtc.Value - DateTime.UtcNow;
@@ -5503,11 +5082,11 @@ namespace Oxide.Plugins
             return $"for {(int)diff.TotalDays}d {diff.Hours}h more";
         }
 
-        private void SendMuteNotice(BasePlayer player, string context)
+        void SendMuteNotice(BasePlayer player, string context)
         {
             if (player == null || !player.IsConnected) return;
             MuteEntry m;
-            if (!_activeMutes.TryGetValue(player.userID, out m) || m == null) return;
+            if (!MuteList.TryGetValue(player.userID, out m) || m == null) return;
 
             string reason = string.IsNullOrEmpty(m.Reason) ? "no reason given" : m.Reason;
             string remaining = FormatMuteRemaining(m);
@@ -5519,27 +5098,23 @@ namespace Oxide.Plugins
                 player.ChatMessage($"<color=#a78bfa>Duration:</color> muted {remaining}. You will not see messages from other players until you are unmuted.");
             }
             else if (context == "send_blocked")
-            {
                 player.ChatMessage($"<color=#a78bfa>[SurvivalAdmins]</color> You are muted ({remaining}). Reason: <color=#fbbf24>{reason}</color>");
-            }
             else
-            {
                 player.ChatMessage($"<color=#a78bfa>[SurvivalAdmins]</color> You have been muted: <color=#fbbf24>{reason}</color> ({remaining}).");
-            }
         }
 
-        private static void SendUnmuteNotice(BasePlayer player)
+        static void SendUnmuteNotice(BasePlayer player)
         {
             if (player == null || !player.IsConnected) return;
             player.ChatMessage("<color=#4ade80>[SurvivalAdmins]</color> Your chat mute has been <color=#4ade80>lifted</color>. You can chat again.");
         }
 
-        private void LoadMutes()
+        void LoadMutes()
         {
             try
             {
                 var stored = Interface.Oxide.DataFileSystem.ReadObject<MutesFile>(MuteDataFile);
-                _activeMutes.Clear();
+                MuteList.Clear();
                 if (stored?.Mutes == null) return;
                 int expired = 0;
                 foreach (var kv in stored.Mutes)
@@ -5551,9 +5126,9 @@ namespace Oxide.Plugins
                         expired++;
                         continue;
                     }
-                    _activeMutes[sid] = kv.Value;
+                    MuteList[sid] = kv.Value;
                 }
-                Puts($"Loaded {_activeMutes.Count} active chat mute(s), {expired} expired and dropped");
+                Puts($"Loaded {MuteList.Count} active chat mute(s), {expired} expired and dropped");
             }
             catch (Exception ex)
             {
@@ -5561,12 +5136,12 @@ namespace Oxide.Plugins
             }
         }
 
-        private void SaveMutes()
+        void SaveMutes()
         {
             try
             {
                 var file = new MutesFile();
-                foreach (var kv in _activeMutes) file.Mutes[kv.Key.ToString()] = kv.Value;
+                foreach (var kv in MuteList) file.Mutes[kv.Key.ToString()] = kv.Value;
                 Interface.Oxide.DataFileSystem.WriteObject(MuteDataFile, file);
             }
             catch (Exception ex)
@@ -5575,22 +5150,21 @@ namespace Oxide.Plugins
             }
         }
 
-        private void CleanupExpiredMutes()
+        void CleanupExpiredMutes()
         {
-            if (_activeMutes.Count == 0) return;
+            if (MuteList.Count == 0) return;
             var now = DateTime.UtcNow;
-            var expired = _activeMutes.Where(kv => kv.Value?.ExpiresAtUtc != null && kv.Value.ExpiresAtUtc.Value <= now)
+            var expired = MuteList.Where(kv => kv.Value?.ExpiresAtUtc != null && kv.Value.ExpiresAtUtc.Value <= now)
                 .Select(kv => kv.Key).ToList();
             if (expired.Count == 0) return;
             foreach (var sid in expired)
             {
-                _activeMutes.Remove(sid);
+                MuteList.Remove(sid);
                 SendUnmuteNotice(BasePlayer.FindByID(sid));
                 Puts($"Chat mute expired for {sid}");
             }
             SaveMutes();
         }
-
         #endregion
     }
 }
