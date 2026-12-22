@@ -23,7 +23,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.17")]
+    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.22")]
     [Description("Forwards Rust gameplay events to the SurvivalAdmins dashboard. Proprietary, see header.")]
     public class SurvivalAdmins : RustPlugin
     {
@@ -70,6 +70,22 @@ namespace Oxide.Plugins
 
             [JsonProperty("categories")]
             public CategoryFlags Categories { get; set; } = new CategoryFlags();
+
+            // dashboard has no say in these four. null = key missing, FixConfig fills it
+
+            // staff list + bans incl. notes
+            [JsonProperty("sync_staff_and_bans")]
+            public bool? SyncStaffAndBans { get; set; }
+
+            // also covers banning an owner/mod, that wipes the role
+            [JsonProperty("allow_remote_role_changes")]
+            public bool? AllowRemoteRoleChanges { get; set; }
+
+            [JsonProperty("allow_remote_item_grants")]
+            public bool? AllowRemoteItemGrants { get; set; }
+
+            [JsonProperty("allow_starter_kits")]
+            public bool? AllowStarterKits { get; set; }
         }
 
         class CategoryFlags
@@ -89,6 +105,7 @@ namespace Oxide.Plugins
         protected override void LoadDefaultConfig()
         {
             config = new PluginConfig();
+            FixConfig();
             SaveConfig();
         }
 
@@ -98,14 +115,71 @@ namespace Oxide.Plugins
             try
             {
                 config = Config.ReadObject<PluginConfig>();
-                if (config == null) LoadDefaultConfig();
             }
-            catch
+            catch (Exception ex)
             {
-                PrintWarning("Config is invalid, writing defaults.");
-                LoadDefaultConfig();
+                // no SaveConfig here, or one missing comma and the defaults overwrite the secret
+                PrintWarning($"SurvivalAdmins.json is broken, staying off until you fix it: {ex.Message}");
+                config = new PluginConfig();
+                FixConfig();
+                return;
             }
+            if (config == null) config = new PluginConfig();
+            FixConfig();
             SaveConfig();
+        }
+
+        void FixConfig()
+        {
+            // server from before 26.12.22: keep it running as it was
+            bool wasRunning = IsSet(config.ServerCode) && IsSet(config.SharedSecret)
+                && config.SyncStaffAndBans == null && config.AllowRemoteRoleChanges == null
+                && config.AllowRemoteItemGrants == null && config.AllowStarterKits == null;
+            config.SyncStaffAndBans = config.SyncStaffAndBans ?? true;
+            config.AllowRemoteRoleChanges = config.AllowRemoteRoleChanges ?? wasRunning;
+            config.AllowRemoteItemGrants = config.AllowRemoteItemGrants ?? wasRunning;
+            config.AllowStarterKits = config.AllowStarterKits ?? wasRunning;
+            if (wasRunning)
+                PrintWarning("New in SurvivalAdmins.json: sync_staff_and_bans, allow_remote_role_changes, allow_remote_item_grants, " +
+                             "allow_starter_kits. All true here because this server was already running. Don't want one? Set it to false and reload.");
+
+            if (config.Categories == null) config.Categories = new CategoryFlags();
+            if (config.FlushMaxBatch < 1 || config.FlushMaxBatch > MaxBatchSize)
+            {
+                int size = config.FlushMaxBatch < 1 ? 200 : MaxBatchSize;
+                PrintWarning($"flush_max_batch {config.FlushMaxBatch} won't work (1-{MaxBatchSize}), taking {size}");
+                config.FlushMaxBatch = size;
+            }
+            if (!(config.FlushIntervalSeconds >= 0.5f)) // catches NaN too
+            {
+                PrintWarning("flush_interval_seconds is below 0.5, taking 2");
+                config.FlushIntervalSeconds = 2f;
+            }
+        }
+
+        static bool IsHttpUrl(string url)
+        {
+            Uri uri;
+            return Uri.TryCreate(url, UriKind.Absolute, out uri) && (uri.Scheme == "https" || uri.Scheme == "http");
+        }
+
+        bool MaySend(string category)
+        {
+            var c = config.Categories;
+            switch (category)
+            {
+                case "connection": return c.Connection;
+                case "chat": return c.Chat;
+                case "combat": return c.Combat;
+                case "loot": return c.Loot;
+                case "entity": return c.Entity;
+                case "admin": return c.Admin;
+                case "raid": return c.Raid;
+                case "farming": return c.Farming;
+                case "anticheat": return c.Anticheat;
+                case "server": return true; // only the wipe event
+                default: return false;
+            }
         }
 
         protected override void SaveConfig() => Config.WriteObject(config, true);
@@ -166,7 +240,6 @@ namespace Oxide.Plugins
             [JsonProperty("welcome")] public WelcomeConfig Welcome;
             [JsonProperty("starter_kit")] public StarterKitConfig StarterKit;
             [JsonProperty("discord_gate")] public DiscordGateConfig DiscordGate;
-            [JsonProperty("latest_plugin_version")] public string LatestPluginVersion;
             [JsonProperty("anticheat")] public bool Anticheat;
             [JsonProperty("origin_items")] public List<string> OriginItems;
         }
@@ -179,6 +252,7 @@ namespace Oxide.Plugins
             [JsonProperty("target_username")] public string TargetName;
             [JsonProperty("reason")] public string Reason;
             [JsonProperty("duration_seconds")] public long Duration;
+            [JsonIgnore] public string FailReason; // shown in the dashboard
         }
 
         class WelcomeConfig
@@ -284,6 +358,11 @@ namespace Oxide.Plugins
         {
             nameof(OnItemSplit), nameof(OnItemStacked), nameof(OnItemCraftFinished)
         };
+        // only while someone is parked behind a card
+        static readonly string[] ParkHooks =
+        {
+            nameof(OnActiveItemChange), nameof(OnItemAction), nameof(CanLootEntity), nameof(CanPickupEntity), nameof(CanMountEntity)
+        };
 
         bool addHookOn;
         bool killHookOn;
@@ -293,8 +372,8 @@ namespace Oxide.Plugins
 
         void Init()
         {
-            configured = IsSet(config?.ServerCode) && IsSet(config?.SharedSecret);
-            foreach (var hooks in new[] { LootHooks, EntityHooks, TrustHooks, RaidHooks, FarmingHooks, AdminHooks, AnticheatHooks, OriginHooks })
+            configured = IsSet(config?.ServerCode) && IsSet(config?.SharedSecret) && IsHttpUrl(config?.ApiBaseUrl);
+            foreach (var hooks in new[] { LootHooks, EntityHooks, TrustHooks, RaidHooks, FarmingHooks, AdminHooks, AnticheatHooks, OriginHooks, ParkHooks })
                 SetHooks(hooks, false);
             Unsubscribe(nameof(OnItemAddedToContainer));
             Unsubscribe(nameof(OnEntityKill));
@@ -331,7 +410,9 @@ namespace Oxide.Plugins
         {
             if (!configured)
             {
-                PrintWarning("server_code and shared_secret are not set. Put the values from the web dashboard into " +
+                if (!IsHttpUrl(config.ApiBaseUrl))
+                    PrintWarning("api_base_url is no usable address, nothing gets sent");
+                else PrintWarning("server_code and shared_secret are not set. Put the values from the web dashboard into " +
                              "oxide/config/SurvivalAdmins.json, then run: oxide.reload SurvivalAdmins");
                 return;
             }
@@ -433,9 +514,6 @@ namespace Oxide.Plugins
         #endregion
 
         #region Helpers
-        bool updateAvailable;
-        string latestVersion;
-
         // name cache, misses kept 2 min
         Dictionary<ulong, string> names = new Dictionary<ulong, string>();
         Dictionary<ulong, float> nameMisses = new Dictionary<ulong, float>();
@@ -451,32 +529,6 @@ namespace Oxide.Plugins
         static string WeaponItem(HitInfo info) => info?.Weapon?.GetItem()?.info?.shortname ?? info?.WeaponPrefab?.ShortPrefabName;
 
         static string WeaponPrefab(HitInfo info) => info?.WeaponPrefab?.ShortPrefabName ?? info?.Weapon?.GetItem()?.info?.shortname;
-
-        // version format 26.09.24
-        void CheckForPluginUpdate(string latest)
-        {
-            if (string.IsNullOrEmpty(latest) || latest == latestVersion) return;
-            latestVersion = latest;
-
-            var parts = latest.Split('.');
-            int major, minor, patch;
-            if (parts.Length < 3 || !int.TryParse(parts[0], out major) || !int.TryParse(parts[1], out minor)
-                || !int.TryParse(parts[2], out patch))
-                return;
-
-            int cmp = major.CompareTo(Version.Major);
-            if (cmp == 0) cmp = minor.CompareTo(Version.Minor);
-            if (cmp == 0) cmp = patch.CompareTo(Version.Patch);
-            updateAvailable = cmp > 0;
-            if (!updateAvailable) return;
-
-            PrintWarning($"Update available: v{latest} (installed v{Version}). Download it from the SurvivalAdmins dashboard.");
-            foreach (var p in BasePlayer.activePlayerList)
-                if (p != null && p.IsConnected && IsStaff(p)) SendUpdateNotice(p);
-        }
-
-        static void SendUpdateNotice(BasePlayer player) =>
-            player.ChatMessage("<color=#f97316>[SurvivalAdmins]</color> Your Plugin has an Update! Please install the latest Version for better experience.");
 
         string LookupName(ulong steamId)
         {
@@ -571,12 +623,6 @@ namespace Oxide.Plugins
             sessions[player.UserIDString] = DateTime.UtcNow;
             CacheName(player.userID, player.displayName);
 
-            if (updateAvailable && IsStaff(player))
-                timer.Once(8f, () =>
-                {
-                    if (player != null && player.IsConnected) SendUpdateNotice(player);
-                });
-
             if (IsChatMuted(player.userID))
                 timer.Once(2.0f, () =>
                 {
@@ -651,7 +697,7 @@ namespace Oxide.Plugins
                 EnqueueEvent("player_banned", "connection", id, name, null,
                     new Dictionary<string, object> { { "address", address ?? "" }, { "reason", reason ?? "" } });
 
-            if (parsed && skipBanReport.Contains(steamId)) return;
+            if (config.SyncStaffAndBans != true || parsed && skipBanReport.Contains(steamId)) return;
 
             ReportBans(new List<object>
             {
@@ -674,7 +720,7 @@ namespace Oxide.Plugins
                 EnqueueEvent("player_unbanned", "connection", id, name, null,
                     new Dictionary<string, object> { { "address", ipAddress ?? "" } });
 
-            if (parsed && skipUnbanReport.Contains(steamId)) return;
+            if (config.SyncStaffAndBans != true || parsed && skipUnbanReport.Contains(steamId)) return;
 
             string payload = JsonConvert.SerializeObject(new Dictionary<string, object>
             {
@@ -704,6 +750,7 @@ namespace Oxide.Plugins
 
         void SyncExistingBans()
         {
+            if (config.SyncStaffAndBans != true) return;
             try
             {
                 var bans = new List<object>();
@@ -856,8 +903,9 @@ namespace Oxide.Plugins
             if (welcomeOpen.Count > 0 || gateOpen.Count > 0)
             {
                 var held = entity as BasePlayer;
-                if (held != null && (welcomeOpen.Contains(held.userID) || gateOpen.Contains(held.userID)))
-                    return true;
+                if (held != null && IsParked(held.userID) && IsSafe(held.userID)) return true;
+                var by = info?.InitiatorPlayer;
+                if (by != null && by != held && IsParked(by.userID)) return true;
             }
 
             if (info == null || !config.Categories.Raid || !IsStructuralTarget(entity)) return null;
@@ -1642,9 +1690,10 @@ namespace Oxide.Plugins
             EnqueueEvent("item_dropped", "loot", r.Player.ToString(), r.Name, null, data);
         }
 
-        void OnItemPickup(Item item, BasePlayer player)
+        object OnItemPickup(Item item, BasePlayer player)
         {
-            if (!config.Categories.Loot || player == null || !IsTracked(item)) return;
+            if (player != null && IsParked(player.userID)) return true;
+            if (!config.Categories.Loot || player == null || !IsTracked(item)) return null;
             var data = new Dictionary<string, object>
             {
                 { "item", ItemKey(item) },
@@ -1654,6 +1703,7 @@ namespace Oxide.Plugins
             };
             if (!IsSingle(item)) data["stack"] = true;
             EnqueueEvent("item_picked_up", "loot", player.UserIDString, player.displayName, null, data);
+            return null;
         }
 
 
@@ -2925,22 +2975,32 @@ namespace Oxide.Plugins
             catch { return ""; }
         }
 
+        // vanilla stuff we log with arguments. Rest = name only, some plugins take a password right in the command
+        static readonly HashSet<string> ArgsWeLog = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "global.kick", "global.ban", "global.banid", "global.unban", "global.mutechat", "global.unmutechat",
+            "global.mutevoice", "global.unmutevoice", "global.ownerid", "global.removeowner", "global.moderatorid", "global.removemoderator",
+            "global.teleport", "global.teleport2me", "global.teleportany", "global.teleportpos",
+            "inventory.give", "inventory.giveid", "inventory.giveto", "inventory.giveall", "inventory.givearm",
+            "entity.spawn", "entity.spawnitem", "env.time"
+        };
+
         void OnServerCommand(ConsoleSystem.Arg arg)
         {
             if (!config.Categories.Admin || arg == null) return;
             var player = arg.Connection?.player as BasePlayer;
             if (player == null || !IsStaff(player)) return;
-            EnqueueEvent("admin_command", "admin", player.UserIDString, player.displayName, null,
-                new Dictionary<string, object>
-                {
-                    { "command", SafeCmdName(arg) },
-                    { "args", SafeArgsString(arg) }
-                });
+            string name = SafeCmdName(arg);
+            string args = SafeArgsString(arg);
+            bool showArgs = ArgsWeLog.Contains(name);
+            var data = new Dictionary<string, object> { { "command", name }, { "args", showArgs ? args : "" } };
+            if (!showArgs && args.Length > 0) data["args_hidden"] = true;
+            EnqueueEvent("admin_command", "admin", player.UserIDString, player.displayName, null, data);
         }
 
         void OnPlayerReported(BasePlayer reporter, string targetName, string targetId, string subject, string message, string type)
         {
-            if (reporter == null) return;
+            if (reporter == null || !config.Categories.Admin) return;
             EnqueueEvent("player_reported", "admin", reporter.UserIDString, reporter.displayName, targetId,
                 new Dictionary<string, object>
                 {
@@ -3076,6 +3136,64 @@ namespace Oxide.Plugins
         }
         #endregion
 
+        #region Screens: parked players
+        // card open = parked: 5 min no damage taken, none dealt either.
+        // Was unlimited until 26.12.18 and you could shoot out of it
+        const float SafeSeconds = 300f;
+        const float SafeAgainAfter = 3600f; // rejoin trick gives no fresh 5 min
+
+        Dictionary<ulong, float> safeSince = new Dictionary<ulong, float>();
+        bool parkHooksOn;
+
+        bool IsParked(ulong id) => welcomeOpen.Contains(id) || gateOpen.Contains(id);
+
+        bool IsSafe(ulong id)
+        {
+            float start;
+            return safeSince.TryGetValue(id, out start) && UnityEngine.Time.realtimeSinceStartup - start < SafeSeconds;
+        }
+
+        // call before adding to welcomeOpen/gateOpen, or our own hook blocks the holster
+        void Park(BasePlayer player)
+        {
+            ulong id = player.userID;
+            float now = UnityEngine.Time.realtimeSinceStartup;
+            if (safeSince.Count > 1000)
+                foreach (var old in safeSince.Where(kv => now - kv.Value > SafeAgainAfter).Select(kv => kv.Key).ToList())
+                    safeSince.Remove(old);
+            float start;
+            if (!safeSince.TryGetValue(id, out start) || now - start > SafeAgainAfter) safeSince[id] = now;
+
+            if (IsParked(id)) return;
+            player.EndLooting();
+            player.UpdateActiveItem(default(ItemId)); // holster
+        }
+
+        void UpdateParkHooks()
+        {
+            bool on = welcomeOpen.Count > 0 || gateOpen.Count > 0;
+            if (on == parkHooksOn) return;
+            parkHooksOn = on;
+            SetHooks(ParkHooks, on);
+            if (config.Categories.Loot) return; // loot has the pickup hook already
+            if (on) Subscribe(nameof(OnItemPickup));
+            else Unsubscribe(nameof(OnItemPickup));
+        }
+
+        object OnActiveItemChange(BasePlayer player, Item oldItem, ItemId newItemId) => NotWhileParked(player);
+
+        object OnItemAction(Item item, string action, BasePlayer player) => NotWhileParked(player);
+
+        object CanLootEntity(BasePlayer player, BaseEntity entity) => NotWhileParked(player);
+
+        object CanPickupEntity(BasePlayer player, BaseEntity entity) => NotWhileParked(player);
+
+        object CanMountEntity(BasePlayer player, BaseMountable entity) => NotWhileParked(player);
+
+        // false, not true: StorageContainer hands a bool straight back
+        object NotWhileParked(BasePlayer player) => player != null && IsParked(player.userID) ? (object)false : null;
+        #endregion
+
         #region Warnings
         // steam id, command id
         Dictionary<ulong, string> hardWarns = new Dictionary<ulong, string>();
@@ -3191,6 +3309,7 @@ namespace Oxide.Plugins
 
         HashSet<ulong> welcomeSeen = new HashSet<ulong>();
         const string WelcomeDataFile = "SurvivalAdminsWelcome";
+        bool welcomeLoaded; // not read = not written, see LeaveFile
 
         // commandId null = real first join, set = dashboard test
         void ShowWelcomeScreen(BasePlayer player, WelcomeConfig cfg, string commandId)
@@ -3198,7 +3317,9 @@ namespace Oxide.Plugins
             if (player == null || cfg == null) return;
 
             CleanupWelcome(player.userID);
+            Park(player);
             welcomeOpen.Add(player.userID);
+            UpdateParkHooks();
             if (commandId != null) welcomeTests[player.userID] = commandId;
             Freeze(player);
 
@@ -3223,7 +3344,8 @@ namespace Oxide.Plugins
         {
             bool wasActive = welcomeOpen.Remove(playerId);
             welcomeTests.Remove(playerId);
-            if (wasActive && !hardWarns.ContainsKey(playerId))
+            UpdateParkHooks();
+            if (wasActive && !hardWarns.ContainsKey(playerId) && !gateOpen.Contains(playerId))
                 frozenAt.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
@@ -3259,17 +3381,23 @@ namespace Oxide.Plugins
             try
             {
                 var stored = Interface.Oxide.DataFileSystem.ReadObject<WelcomeFile>(WelcomeDataFile);
-                LoadIds(welcomeSeen, stored?.Seen);
+                if (stored == null) throw new Exception("empty file");
+                LoadIds(welcomeSeen, stored.Seen);
+                welcomeLoaded = true;
                 Puts($"Loaded {welcomeSeen.Count} welcome acknowledgement(s)");
             }
             catch (Exception ex)
             {
-                PrintWarning($"Could not load the welcome list: {ex.Message}");
+                LeaveFile(WelcomeDataFile, ex);
             }
         }
 
+        void LeaveFile(string file, Exception ex) =>
+            PrintWarning($"Can't read oxide/data/{file}.json, hands off until it is repaired or deleted (then reload). Nothing new is saved: {ex.Message}");
+
         void SaveWelcomeSeen()
         {
+            if (!welcomeLoaded) return;
             try { Interface.Oxide.DataFileSystem.WriteObject(WelcomeDataFile, new WelcomeFile { Seen = IdStrings(welcomeSeen) }); }
             catch (Exception ex) { PrintWarning($"Could not save the welcome list: {ex.Message}"); }
         }
@@ -3293,7 +3421,7 @@ namespace Oxide.Plugins
         }
         #endregion
 
-        #region Discord gate (PRO)
+        #region Discord gate
         DiscordGateConfig gateCfg;
 
         bool GateOn => gateCfg != null && gateCfg.Enabled && !string.IsNullOrEmpty(gateCfg.InviteUrl);
@@ -3302,6 +3430,7 @@ namespace Oxide.Plugins
 
         HashSet<ulong> linkedIds = new HashSet<ulong>();
         const string LinkedDataFile = "SurvivalAdminsDiscordLinked";
+        bool linkedLoaded;
 
         class GateStrings
         {
@@ -3464,12 +3593,14 @@ namespace Oxide.Plugins
             if (player == null || string.IsNullOrEmpty(invite)) return;
 
             CleanupDiscordGate(player.userID);
+            Park(player);
             gateOpen.Add(player.userID);
+            UpdateParkHooks();
             Freeze(player);
 
             var s = GateTextsFor(player);
 
-            string qrUrl = "https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=10&data=" + Uri.EscapeDataString(invite);
+            string qrUrl = GateQrUrl(invite);
 
             // no CursorEnabled, chat has to work for /salink
             var c = Card(CuiDiscordOverlay, CuiDiscordCard, Blurple, "0 0.3", "0.27 0.37", "0.73 0.97", false);
@@ -3479,9 +3610,12 @@ namespace Oxide.Plugins
             Label(c, CuiDiscordCard, s.Title, 21, true, TextAnchor.MiddleLeft, "1 1 1 1", "0.05 0.78", "0.95 0.87");
             TextBox(c, CuiDiscordCard, "SA_DiscordBody", Blurple, "0.04 0.07", "0.58 0.76", "0.02 1",
                 string.Format(s.Body, invite), 12, "0.05 0.03", "0.97 0.97");
-            Panel(c, CuiDiscordCard, "1 1 1 1", "0.62 0.20", "0.95 0.62", "SA_DiscordQrBg");
-            Image(c, "SA_DiscordQrBg", "SA_DiscordQr", qrUrl, "0.07 0.07", "0.93 0.93");
-            Label(c, CuiDiscordCard, s.ScanHint, 12, true, TextAnchor.MiddleCenter, Blurple + " 1", "0.60 0.1", "0.97 0.18");
+            if (qrUrl != null)
+            {
+                Panel(c, CuiDiscordCard, "1 1 1 1", "0.62 0.20", "0.95 0.62", "SA_DiscordQrBg");
+                Image(c, "SA_DiscordQrBg", "SA_DiscordQr", qrUrl, "0.07 0.07", "0.93 0.93");
+                Label(c, CuiDiscordCard, s.ScanHint, 12, true, TextAnchor.MiddleCenter, Blurple + " 1", "0.60 0.1", "0.97 0.18");
+            }
             CuiHelper.AddUi(player, c);
 
             // url has to stand alone to be clickable
@@ -3496,9 +3630,31 @@ namespace Oxide.Plugins
             Puts($"Discord gate shown to {player.displayName} ({player.UserIDString})");
         }
 
+        // our API draws the QR, was api.qrserver.com. The client fetches it itself, so the API sees the player's IP.
+        // null = no discord invite, card comes without QR
+        string GateQrUrl(string invite)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(invite.Contains("://") ? invite : "https://" + invite, UriKind.Absolute, out uri)) return null;
+            string host = uri.Host.ToLowerInvariant();
+            string code = uri.AbsolutePath.Trim('/');
+            if (host.StartsWith("www.")) host = host.Substring(4);
+            if (host == "discord.com" || host == "discordapp.com")
+            {
+                if (!code.StartsWith("invite/")) return null;
+                code = code.Substring(7);
+            }
+            else if (host != "discord.gg") return null;
+            if (code.Length < 2 || code.Length > 64) return null;
+            foreach (char ch in code)
+                if (!(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_')) return null;
+            return Url("/qr/discord.png?i=" + code);
+        }
+
         void CleanupDiscordGate(ulong playerId)
         {
             bool wasActive = gateOpen.Remove(playerId);
+            UpdateParkHooks();
             if (wasActive && !hardWarns.ContainsKey(playerId) && !welcomeOpen.Contains(playerId))
                 frozenAt.Remove(playerId);
 
@@ -3512,17 +3668,20 @@ namespace Oxide.Plugins
             try
             {
                 var stored = Interface.Oxide.DataFileSystem.ReadObject<LinkedFile>(LinkedDataFile);
-                LoadIds(linkedIds, stored?.Linked);
+                if (stored == null) throw new Exception("empty file");
+                LoadIds(linkedIds, stored.Linked);
+                linkedLoaded = true;
                 Puts($"Loaded {linkedIds.Count} discord link(s)");
             }
             catch (Exception ex)
             {
-                PrintWarning($"Could not load the discord link list: {ex.Message}");
+                LeaveFile(LinkedDataFile, ex);
             }
         }
 
         void SaveDiscordLinked()
         {
+            if (!linkedLoaded) return;
             try { Interface.Oxide.DataFileSystem.WriteObject(LinkedDataFile, new LinkedFile { Linked = IdStrings(linkedIds) }); }
             catch (Exception ex) { PrintWarning($"Could not save the discord link list: {ex.Message}"); }
         }
@@ -3979,6 +4138,11 @@ namespace Oxide.Plugins
         void CcRaidTest(ConsoleSystem.Arg arg)
         {
             if (arg.Connection != null && !arg.IsAdmin) return;
+            if (!config.Categories.Raid)
+            {
+                arg.ReplyWith("Raid category is off, nothing to test");
+                return;
+            }
             var attackerId = arg.Connection?.userid.ToString() ?? "76561198000000001";
             var attackerName = arg.Connection?.username ?? "SyntheticTest";
 
@@ -4005,6 +4169,7 @@ namespace Oxide.Plugins
 
         #region Transport
         const int MaxBufferedEvents = 10000;
+        const int MaxBatchSize = 500; // more = HTTP 400
 
         List<QueuedEvent> eventBuffer = new List<QueuedEvent>();
         int dropped;
@@ -4015,7 +4180,8 @@ namespace Oxide.Plugins
         void EnqueueEvent(string eventType, string category, string steamId, string username, string targetId,
             Dictionary<string, object> data)
         {
-            if (!configured) return;
+            // checked here and not in the hooks, dashboard requests end up here too
+            if (!configured || !MaySend(category)) return;
 
             data = data ?? new Dictionary<string, object>();
             if (!string.IsNullOrEmpty(username) && !data.ContainsKey("username"))
@@ -4044,43 +4210,50 @@ namespace Oxide.Plugins
             });
         }
 
+        // force = unload/shutdown, one try per batch. The old do/while never got out with an empty api url
         void FlushBuffer(bool force)
         {
-            if (flushBusy && !force)
-                return;
-            do
+            if (!configured || flushBusy && !force) return;
+            int size = Math.Max(1, config.FlushMaxBatch);
+            int rounds = force ? (eventBuffer.Count + size - 1) / size : 1;
+            while (rounds-- > 0 && eventBuffer.Count > 0)
+                if (!SendBatch(size)) return;
+        }
+
+        // false = answer was already there and bad, events are back in the buffer
+        bool SendBatch(int size)
+        {
+            int take = Math.Min(eventBuffer.Count, size);
+            var batch = eventBuffer.GetRange(0, take);
+            eventBuffer.RemoveRange(0, take);
+
+            string body = JsonConvert.SerializeObject(new Dictionary<string, object> { { "events", batch } });
+            flushBusy = true;
+            bool failed = false;
+            Post("/ingest", body, 15f, (code, _) =>
             {
-                if (eventBuffer.Count == 0)
-                    return;
-                int take = Math.Min(eventBuffer.Count, config.FlushMaxBatch);
-                var batch = eventBuffer.GetRange(0, take);
-                eventBuffer.RemoveRange(0, take);
-
-                string body = JsonConvert.SerializeObject(new Dictionary<string, object> { { "events", batch } });
-                flushBusy = true;
-                Post("/ingest", body, 15f, (code, _) =>
+                flushBusy = false;
+                if (code >= 200 && code < 300)
                 {
-                    flushBusy = false;
-                    if (code >= 200 && code < 300)
-                    {
-                        flushFails = 0;
-                        return;
-                    }
+                    flushFails = 0;
+                    return;
+                }
 
-                    flushFails++;
-                    // failed batch goes back in front, keeps the events in order
-                    if (eventBuffer.Count + batch.Count <= MaxBufferedEvents)
-                        eventBuffer.InsertRange(0, batch);
-                    else
-                    {
-                        dropped += batch.Count;
-                        if (flushFails <= 3)
-                            PrintWarning($"Buffer overflow, dropping {batch.Count} events");
-                    }
-                    if (flushFails <= 3 || flushFails % 30 == 0)
-                        PrintWarning($"Ingest failed: HTTP {code}, {batch.Count} events queued again (fails: {flushFails})");
-                });
-            } while (force);
+                failed = true;
+                flushFails++;
+                // failed batch goes back in front, keeps the events in order
+                if (eventBuffer.Count + batch.Count <= MaxBufferedEvents)
+                    eventBuffer.InsertRange(0, batch);
+                else
+                {
+                    dropped += batch.Count;
+                    if (flushFails <= 3)
+                        PrintWarning($"Buffer overflow, dropping {batch.Count} events");
+                }
+                if (flushFails <= 3 || flushFails % 30 == 0)
+                    PrintWarning($"Ingest failed: HTTP {code}, {batch.Count} events queued again (fails: {flushFails})");
+            });
+            return !failed;
         }
 
         void Post(string path, string body, float timeout, Action<int, string> done) => Send(RequestMethod.POST, path, body, timeout, done);
@@ -4114,6 +4287,7 @@ namespace Oxide.Plugins
             headers["X-SurvivalAdmins-Timestamp"] = time;
             headers["X-SurvivalAdmins-Server"] = config.ServerCode;
             headers["X-SurvivalAdmins-Signature"] = sig;
+            // API needs it for older plugins, no update check behind it
             headers["X-SurvivalAdmins-Plugin-Version"] = Version.ToString();
 
             try { webrequest.Enqueue(Url(path), body, (code, response) => done(code, response), this, method, headers, timeout); }
@@ -4144,6 +4318,7 @@ namespace Oxide.Plugins
 
         void SyncAdminList(bool force)
         {
+            if (config.SyncStaffAndBans != true) return;
             var admins = new List<Dictionary<string, string>>();
             var sig = new StringBuilder();
             try
@@ -4538,6 +4713,8 @@ namespace Oxide.Plugins
         StarterKitConfig kitCfg;
         string wipeId = "";
         HashSet<ulong> kitGiven = new HashSet<ulong>();
+        bool kitLoaded; // no list, no kits. Otherwise everybody gets a second one
+        bool kitHintDone;
         HashSet<ulong> kitPending = new HashSet<ulong>();
 
         string ComputeWipeId()
@@ -4552,12 +4729,11 @@ namespace Oxide.Plugins
             try
             {
                 wipeId = ComputeWipeId();
-                KitGrantedFile stored = null;
-                try { stored = Interface.Oxide.DataFileSystem.ReadObject<KitGrantedFile>(KitDataFile); }
-                catch (Exception ex) { PrintWarning($"Could not read {KitDataFile}: {ex.Message}"); }
-
+                var stored = Interface.Oxide.DataFileSystem.ReadObject<KitGrantedFile>(KitDataFile);
+                if (stored == null) throw new Exception("empty file");
                 kitGiven.Clear();
-                if (stored == null || stored.WipeId != wipeId)
+                kitLoaded = true;
+                if (stored.WipeId != wipeId)
                 {
                     SaveKitGranted();
                     Puts("Starter kit grants reset for a new wipe.");
@@ -4568,14 +4744,27 @@ namespace Oxide.Plugins
             }
             catch (Exception ex)
             {
-                PrintWarning($"Could not load the starter kit list: {ex.Message}");
+                kitLoaded = false;
+                LeaveFile(KitDataFile, ex);
             }
         }
 
         void SaveKitGranted()
         {
+            if (!kitLoaded) return;
             try { Interface.Oxide.DataFileSystem.WriteObject(KitDataFile, new KitGrantedFile { WipeId = wipeId, Granted = IdStrings(kitGiven) }); }
             catch (Exception ex) { PrintWarning($"Could not save the starter kit list: {ex.Message}"); }
+        }
+
+        void TakeKit(StarterKitConfig kit)
+        {
+            bool wanted = kit != null && kit.Enabled;
+            kitCfg = wanted && config.AllowStarterKits == true && kitLoaded ? kit : null;
+            if (wanted && config.AllowStarterKits != true && !kitHintDone)
+            {
+                kitHintDone = true;
+                Puts("Dashboard has a starter kit, but allow_starter_kits is off. Not handing any out.");
+            }
         }
 
         // 2s later or rust overwrites the loadout
@@ -4644,6 +4833,7 @@ namespace Oxide.Plugins
         {
             public DateTime At;
             public bool Failed;
+            public string Reason;
         }
 
         Dictionary<string, DoneCommand> doneCmds = new Dictionary<string, DoneCommand>();
@@ -4687,10 +4877,11 @@ namespace Oxide.Plugins
 
                 welcomeCfg = data.Welcome;
                 gateCfg = data.DiscordGate;
-                CheckForPluginUpdate(data.LatestPluginVersion);
+                if (!GateOn && gateOpen.Count > 0) // gate got turned off, unfreeze whoever is still in it
+                    foreach (var id in gateOpen.ToList()) CleanupDiscordGate(id);
                 SetAnticheat(data.Anticheat && config.Categories.Anticheat);
                 SetOriginItems(config.Categories.Loot ? data.OriginItems : null);
-                kitCfg = data.StarterKit;
+                TakeKit(data.StarterKit);
                 GrantKitToOnline();
 
                 if (lastPollHadCmds) RunCommands(data.Commands);
@@ -4701,6 +4892,7 @@ namespace Oxide.Plugins
         {
             var done = new List<string>();
             var failed = new List<string>();
+            var reasons = new Dictionary<string, string>();
             foreach (var cmd in commands)
             {
                 if (cmd == null) continue;
@@ -4708,6 +4900,7 @@ namespace Oxide.Plugins
                 if (cmd.Id != null && doneCmds.TryGetValue(cmd.Id, out before))
                 {
                     (before.Failed ? failed : done).Add(cmd.Id);
+                    if (before.Failed && before.Reason != null) reasons[cmd.Id] = before.Reason;
                     continue;
                 }
 
@@ -4729,20 +4922,26 @@ namespace Oxide.Plugins
                     result = givenUp ? CmdResult.Failed : CmdResult.Waiting;
                 }
                 if (result == CmdResult.Done) done.Add(cmd.Id);
-                else if (result == CmdResult.Failed) failed.Add(cmd.Id);
+                else if (result == CmdResult.Failed)
+                {
+                    failed.Add(cmd.Id);
+                    if (cmd.Id != null && cmd.FailReason != null) reasons[cmd.Id] = cmd.FailReason;
+                }
             }
             ConfirmCommands(done, null);
-            ConfirmCommands(failed, null, true);
+            ConfirmCommands(failed, null, true, reasons);
         }
 
-        void ConfirmCommands(List<string> ids, string label, bool failed = false)
+        void ConfirmCommands(List<string> ids, string label, bool failed = false, Dictionary<string, string> reasons = null)
         {
             if (ids.Count == 0) return;
             var now = DateTime.UtcNow;
             foreach (var id in ids)
             {
                 if (id == null) continue;
-                doneCmds[id] = new DoneCommand { At = now, Failed = failed };
+                string why = null;
+                reasons?.TryGetValue(id, out why);
+                doneCmds[id] = new DoneCommand { At = now, Failed = failed, Reason = why };
                 failedCmds.Remove(id);
             }
             if (doneCmds.Count > 200)
@@ -4753,16 +4952,29 @@ namespace Oxide.Plugins
             }
 
             string what = (label ?? $"{ids.Count} command(s)") + (failed ? " (status failed)" : "");
-            string payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+            var body = new Dictionary<string, object>
             {
                 { "command_ids", ids },
                 { "status", failed ? "failed" : "done" }
-            });
+            };
+            if (reasons != null && reasons.Count > 0) body["reasons"] = reasons;
+            string payload = JsonConvert.SerializeObject(body);
             Post("/command-result", payload, 5f, (code, _) =>
             {
                 if (code >= 200 && code < 300) Puts($"Confirmed {what}");
                 else PrintWarning($"Confirming {what} failed: HTTP {code}");
             });
+        }
+
+        // bans.cfg/users.cfg are line based and run as console commands on startup:
+        // never let a line break from the backend reach ServerUsers (P4-01)
+        static string OneLine(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            var sb = new System.Text.StringBuilder(s.Length);
+            foreach (var ch in s)
+                sb.Append(char.IsControl(ch) || ch == (char)0x2028 || ch == (char)0x2029 ? ' ' : ch);
+            return sb.ToString().Trim();
         }
 
         CmdResult ExecuteCommand(PendingCommand cmd)
@@ -4771,7 +4983,8 @@ namespace Oxide.Plugins
             bool hasTarget = ulong.TryParse(cmd.Target, out target);
             var online = hasTarget ? BasePlayer.FindByID(target) : null;
             if (online != null && !online.IsConnected) online = null;
-            string reason = cmd.Reason;
+            cmd.TargetName = OneLine(cmd.TargetName);
+            string reason = OneLine(cmd.Reason);
 
             switch (cmd.Command)
             {
@@ -4789,6 +5002,9 @@ namespace Oxide.Plugins
 
                 case "ban":
                     if (!hasTarget) return Invalid(cmd);
+                    // one users.cfg entry per player, banning an owner kills the role
+                    if (config.AllowRemoteRoleChanges != true && HasRole(target))
+                        return TurnDown(cmd, "target_is_staff", $"{cmd.Target} is owner or moderator and allow_remote_role_changes is off");
                     reason = string.IsNullOrEmpty(reason) ? "Banned by admin" : reason;
                     online?.Kick(reason);
                     skipBanReport.Add(target);
@@ -4808,34 +5024,47 @@ namespace Oxide.Plugins
 
                 case "unban":
                     if (!hasTarget) return Invalid(cmd);
+                    // used to remove owners as well. Still Done, or the ban hangs in the dashboard forever
+                    var entry = ServerUsers.Get(target);
+                    if (entry == null || entry.group != ServerUsers.UserGroup.Banned)
+                    {
+                        Puts($"Unban {cmd.Target}: not banned here, skipped");
+                        return CmdResult.Done;
+                    }
                     RemoveServerUser(target);
                     Puts($"Unbanned {cmd.Target}");
                     return CmdResult.Done;
 
                 case "grant_moderator":
                 case "grant_owner":
+                    if (config.AllowRemoteRoleChanges != true) return TurnDown(cmd, "disabled_locally", "allow_remote_role_changes is off");
                     if (hasTarget) GrantRole(target, cmd.Command == "grant_owner", cmd.TargetName);
                     SyncAdminList(true);
                     return CmdResult.Done;
 
                 case "remove_admin":
+                    if (config.AllowRemoteRoleChanges != true) return TurnDown(cmd, "disabled_locally", "allow_remote_role_changes is off");
                     if (hasTarget) RemoveRole(target);
                     SyncAdminList(true);
                     return CmdResult.Done;
 
                 case "inspect_container":
+                    if (!config.Categories.Loot) return TurnDown(cmd, "category_disabled", "the loot category is off");
                     InspectContainer(cmd);
                     return CmdResult.Done;
 
                 case "locate_item":
+                    if (!config.Categories.Loot) return TurnDown(cmd, "category_disabled", "the loot category is off");
                     LocateItem(cmd);
                     return CmdResult.Done;
 
                 case "inspect_player":
+                    if (!config.Categories.Loot) return TurnDown(cmd, "category_disabled", "the loot category is off");
                     InspectPlayer(cmd);
                     return CmdResult.Done;
 
                 case "give_item":
+                    if (config.AllowRemoteItemGrants != true) return TurnDown(cmd, "disabled_locally", "allow_remote_item_grants is off");
                     return GiveItemTo(cmd);
 
                 case "global_warn":
@@ -4912,6 +5141,19 @@ namespace Oxide.Plugins
             return CmdResult.Failed;
         }
 
+        CmdResult TurnDown(PendingCommand cmd, string reason, string why)
+        {
+            cmd.FailReason = reason;
+            Puts($"{cmd.Command} from the dashboard turned down: {why}");
+            return CmdResult.Failed;
+        }
+
+        static bool HasRole(ulong id)
+        {
+            var entry = ServerUsers.Get(id);
+            return entry != null && (entry.group == ServerUsers.UserGroup.Owner || entry.group == ServerUsers.UserGroup.Moderator);
+        }
+
         void RemoveServerUser(ulong steamId)
         {
             skipUnbanReport.Add(steamId);
@@ -4953,8 +5195,8 @@ namespace Oxide.Plugins
                 return;
             }
 
-            string name = LookupName(steamId);
-            if (string.IsNullOrEmpty(name)) name = string.IsNullOrEmpty(fallbackName) ? "unnamed" : fallbackName;
+            string name = OneLine(LookupName(steamId));
+            if (string.IsNullOrEmpty(name)) name = string.IsNullOrEmpty(fallbackName) ? "unnamed" : OneLine(fallbackName);
             ServerUsers.Set(steamId, owner ? ServerUsers.UserGroup.Owner : ServerUsers.UserGroup.Moderator,
                 name, "Granted via SurvivalAdmins dashboard");
             ServerUsers.Save();
@@ -4999,6 +5241,7 @@ namespace Oxide.Plugins
         // steam id, mute
         Dictionary<ulong, MuteEntry> muteList = new Dictionary<ulong, MuteEntry>();
         const string MuteDataFile = "SurvivalAdminsMutes";
+        bool mutesLoaded;
 
         bool IsChatMuted(ulong steamId)
         {
@@ -5048,8 +5291,10 @@ namespace Oxide.Plugins
             try
             {
                 var stored = Interface.Oxide.DataFileSystem.ReadObject<MutesFile>(MuteDataFile);
+                if (stored == null) throw new Exception("empty file");
                 muteList.Clear();
-                if (stored?.Mutes == null) return;
+                mutesLoaded = true;
+                if (stored.Mutes == null) return;
                 int expired = 0;
                 foreach (var kv in stored.Mutes)
                 {
@@ -5066,12 +5311,14 @@ namespace Oxide.Plugins
             }
             catch (Exception ex)
             {
-                PrintWarning($"Could not load the mutes: {ex.Message}");
+                mutesLoaded = false;
+                LeaveFile(MuteDataFile, ex);
             }
         }
 
         void SaveMutes()
         {
+            if (!mutesLoaded) return;
             try
             {
                 var file = new MutesFile();

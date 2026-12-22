@@ -1,14 +1,17 @@
 # What the plugin sends, and where
 
-Short version: game events and player positions from **your** server go to **one** place, the SurvivalAdmins API in Germany. Every request is signed. The dashboard can never connect into your server; the plugin asks for pending commands and only runs the fixed set listed below.
+Short version: game events and player positions from **your** server go to **one** place, the SurvivalAdmins API in Germany. Every request is signed. The plugin opens no port; it asks the API for pending commands and only runs the fixed set listed below. What the dashboard may do beyond moderation is decided by switches in your own config file.
 
 ## Where data goes
 
 | Destination | What | Why |
 |---|---|---|
 | `api.survivaladmins.aurexion.de` (netcup, Germany) | everything listed below | the service itself |
-| `api.qrserver.com` | only the Discord invite link of your server, to draw a QR code | only if you turn on the Discord gate; the player's game client loads that image |
-| `survivaladmins.aurexion.de` | nothing is sent; the game client loads the logo image | in-game cards (welcome, Discord gate) |
+| `survivaladmins.aurexion.de` | nothing is sent by the plugin | logo image on the in-game cards |
+
+**Images on in-game cards.** The welcome card and the Discord card show a logo (`survivaladmins.aurexion.de`), the Discord card also a QR code of your invite link (`api.survivaladmins.aurexion.de/qr/discord.png`). Rust game clients load such images themselves, so these two servers see the **IP address of the player** who has the card open, as with any image on the web. If you use neither the welcome screen nor required Discord linking, no client loads anything. Up to 26.12.18 the QR code came from `api.qrserver.com`; since 26.12.22 no third party is involved.
+
+**Version header.** Every request carries the plugin version, so the API can answer older plugins correctly and the dashboard can show that a newer one exists. The plugin doesn't check for updates, doesn't download anything and shows no update messages.
 
 No analytics, no tracking, no other third parties. The plugin does nothing until `server_code` and `shared_secret` are set.
 
@@ -27,26 +30,40 @@ No analytics, no tracking, no other third parties. The plugin does nothing until
 | `loot` | boxes opened/destroyed, items taken/dropped/picked up, item links, inventory snapshot when an admin opens a player's inventory | SteamID, name, item, amount, position |
 | `entity` | built, upgraded, demolished, doors, tool cupboard auth/clear, team join/leave/kick | SteamID, name, owner, position, team |
 | `raid` | explosives used, entities destroyed, raid damage (bucketed per 3 s) | attacker, building owner, position |
-| `admin` | admin commands, F7 reports, items given, warnings acknowledged | SteamIDs, names, report text |
+| `admin` | console commands of owners and moderators, F7 reports, items given, warnings acknowledged | SteamIDs, names, report text. Of a console command only the **name** is sent. Arguments are sent for a fixed list of vanilla commands only: kick, ban, unban, mute, owner/moderator, teleport, `inventory.give*`, `entity.spawn*`, `env.time`. Arguments of any other command, including those of other plugins, stay on your server |
 | `players` | positions for the live map | SteamID, name, position, health, team, sleeping/wounded |
 | `farming` | gathered resources (summed) | SteamID, amounts |
 | `anticheat` | violation counters and shooting statistics (summed) | SteamID, counters |
 
-Plus, independent of categories: wipe detection, server info (name, map seed/size, player count, plugin version), the rendered map image once per wipe, the admin list, and the results of commands.
+**Staff and bans** (`sync_staff_and_bans`, on by default): SteamID, name and role of every owner and moderator, on change and at least every 10 minutes. SteamID, name and **ban notes** of every active ban when the plugin starts, and bans and unbans made in the server console. The dashboard needs this for its staff and ban lists. Switched off, none of it is sent; bans made in the console are then missing in the dashboard, and after a console unban you also have to unban in the dashboard.
 
-Turn a category off in `oxide/config/SurvivalAdmins.json` and its hooks are not registered at all.
+Always sent, because the service does not work without it: wipe detection, map seed and size, plugin version, the rendered map image once per wipe (`map_render_enabled`), the results of commands, and with required Discord linking the SteamID of a joining player to ask whether he is linked, and the code he types with `/salink`.
+
+A category that is off in `oxide/config/SurvivalAdmins.json` never leaves the server. That is checked in one place, right before an event is queued, so it also holds for things the dashboard asks for: with `loot` off, inventory view, box view and item search are refused.
 
 ## Commands the dashboard can trigger
 
 Only these, each one written to the team log in the dashboard with who did it:
 
-`kick`, `ban`, `unban`, `soft_warn`, `hard_warn`, `global_warn`, `chat_mute`, `chat_unmute`, `give_item`, `inspect_player`, `inspect_container`, `locate_item`, `grant_owner`, `grant_moderator`, `remove_admin`, `welcome_test` (and the starter-kit rockets `rocket_basic/fire/hv`).
+| Commands | Needs |
+|---|---|
+| `kick`, `ban`, `unban`, `soft_warn`, `hard_warn`, `global_warn`, `chat_mute`, `chat_unmute`, `welcome_test` | nothing, this is the moderation itself |
+| `inspect_player`, `inspect_container`, `locate_item` | category `loot` on |
+| `grant_owner`, `grant_moderator`, `remove_admin`, and `ban` on an owner or moderator | `allow_remote_role_changes`, **off** by default |
+| `give_item` | `allow_remote_item_grants`, **off** by default |
+| starter kit (no command, the item list comes with the poll) | `allow_starter_kits`, **off** by default |
 
-There is **no** generic console or code execution path through the plugin.
+`unban` only ever removes a ban. An owner or moderator entry in `users.cfg` is left alone.
+
+There is **no** generic console or code execution path through the plugin. (The RCON console in the dashboard is separate: it works only if you store your RCON password there, and does not use the plugin.)
+
+## Welcome and Discord screen
+
+While one of these cards is open the player is frozen and can't attack, loot, pick up, mount or use items. He can't be hurt for the first 5 minutes; after that damage counts again, even if the card is still open. Rejoining does not start new 5 minutes within an hour. If required Discord linking is switched off in the dashboard, every open Discord card closes within seconds.
 
 ## How long it is kept
 
-Free: newest 1,000 events per event type and server, Pro: 30,000, in any case **at most 30 days**. Position history (Pro time travel) 7 days. Database backups 14 days. Full list: [privacy policy, section 10](https://survivaladmins.aurexion.de/datenschutz).
+Free: newest 10,000 events per event type and server, Pro: 30,000, in any case **at most 30 days**. Position history (Pro time travel) 7 days. Database backups 14 days. Full list: [privacy policy, section 10](https://survivaladmins.aurexion.de/datenschutz).
 
 ## Who is responsible
 

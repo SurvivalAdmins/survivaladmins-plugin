@@ -21,10 +21,35 @@ You can always download the newest version from the dashboard (Settings > Plugin
 |---|---|---|
 | `server_code`, `shared_secret` | `REPLACE-ME` | From the dashboard. Nothing is sent while these are unset. |
 | `api_base_url` | `https://api.survivaladmins.aurexion.de` | Where events go. |
-| `categories.*` | all `true` | Turn whole event groups off: `connection`, `chat`, `combat`, `loot`, `entity`, `admin`, `raid`, `players`, `farming`, `anticheat`. Hooks of a disabled group are not even registered. |
+| `categories.*` | all `true` | Turn whole event groups off: `connection`, `chat`, `combat`, `loot`, `entity`, `admin`, `raid`, `players`, `farming`, `anticheat`. Nothing of a disabled group leaves the server, not even when the dashboard asks for it. |
+| `sync_staff_and_bans` | `true` | Sends the owner/moderator list and the active bans with their notes to the dashboard. |
+| `allow_remote_role_changes` | `false` | Lets the dashboard grant and remove owner/moderator, and ban somebody who has one of these roles. |
+| `allow_remote_item_grants` | `false` | Lets the dashboard put items into a player's inventory. |
+| `allow_starter_kits` | `false` | Gives every player the kit set in the dashboard, once per wipe. |
 | `position_interval_seconds` | `10` | How often player positions are sent (live map). |
-| `flush_interval_seconds`, `flush_max_batch` | `2`, `200` | Event batching. |
+| `flush_interval_seconds`, `flush_max_batch` | `2`, `200` | Event batching. At least 0.5 seconds, 1 to 500 events. |
 | `map_render_enabled`, `map_render_resolution` | `true`, `3072` | Renders the map image once per wipe for the live map. |
+
+The last four switches (`sync_staff_and_bans` and the three `allow_...`) can only be changed in this file, never from the dashboard. If the dashboard asks for something that is off, the plugin refuses and the dashboard shows why.
+
+**Updating from a version before 26.12.22:** a server that is already set up gets all four as `true`, so nothing stops working, and the plugin says so once in the console. Set them to `false` and reload the plugin if you don't want them.
+
+## Free and Pro
+
+Everything is free of charge, there is nothing to buy. Pro is given to a server on request in the dashboard.
+
+| | Free | Pro |
+|---|---|---|
+| Servers per account | 1 | 3 |
+| Stored events per type | 10,000 | 30,000 |
+| Logs, raids, statistics, live map, RCON console | yes | yes |
+| Kick, ban, warnings, chat mutes, penalty catalog, F7 reports | yes | yes |
+| Anticheat score, Discord bot, required Discord linking, webhooks, welcome screen | yes | yes |
+| Player notes, linked accounts, team access for other admins | no | yes |
+| Inventory view, giving items, item origin, starter kit | no | yes |
+| Time travel on the map, Discord polls, scheduled global warnings | no | yes |
+
+The plugin file is the same for both.
 
 ## Console and chat
 
