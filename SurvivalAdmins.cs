@@ -23,7 +23,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.22")]
+    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.23")]
     [Description("Forwards Rust gameplay events to the SurvivalAdmins dashboard. Proprietary, see header.")]
     public class SurvivalAdmins : RustPlugin
     {
@@ -361,7 +361,7 @@ namespace Oxide.Plugins
         // only while someone is parked behind a card
         static readonly string[] ParkHooks =
         {
-            nameof(OnActiveItemChange), nameof(OnItemAction), nameof(CanLootEntity), nameof(CanPickupEntity), nameof(CanMountEntity)
+            nameof(CanBuild), nameof(OnItemAction), nameof(CanLootEntity), nameof(CanPickupEntity), nameof(CanMountEntity)
         };
 
         bool addHookOn;
@@ -2553,6 +2553,7 @@ namespace Oxide.Plugins
 
         void LogThrowable(BasePlayer player, BaseEntity entity, ThrownWeapon item, string how)
         {
+            if (RemoveIfParked(player, entity) || !config.Categories.Raid) return;
             var held = item?.GetItem();
             string sn = held?.info?.shortname;
             if (sn != null && RaidThrowables.Contains(sn))
@@ -2562,6 +2563,7 @@ namespace Oxide.Plugins
         void OnRocketLaunched(BasePlayer player, BaseEntity entity)
         {
             if (player == null || entity == null) return;
+            if (RemoveIfParked(player, entity) || !config.Categories.Raid) return;
             string sn;
             switch (entity.ShortPrefabName)
             {
@@ -3153,7 +3155,6 @@ namespace Oxide.Plugins
             return safeSince.TryGetValue(id, out start) && UnityEngine.Time.realtimeSinceStartup - start < SafeSeconds;
         }
 
-        // call before adding to welcomeOpen/gateOpen, or our own hook blocks the holster
         void Park(BasePlayer player)
         {
             ulong id = player.userID;
@@ -3165,8 +3166,8 @@ namespace Oxide.Plugins
             if (!safeSince.TryGetValue(id, out start) || now - start > SafeAgainAfter) safeSince[id] = now;
 
             if (IsParked(id)) return;
-            player.EndLooting();
-            player.UpdateActiveItem(default(ItemId)); // holster
+            // leave the active item alone, in 26.12.22 a player couldn't move after closing the card
+            if (player.inventory != null && player.inventory.loot != null && player.inventory.loot.IsLooting()) player.EndLooting();
         }
 
         void UpdateParkHooks()
@@ -3175,12 +3176,21 @@ namespace Oxide.Plugins
             if (on == parkHooksOn) return;
             parkHooksOn = on;
             SetHooks(ParkHooks, on);
+            if (!config.Categories.Raid) SetHooks(RaidHooks, on);
             if (config.Categories.Loot) return; // loot has the pickup hook already
             if (on) Subscribe(nameof(OnItemPickup));
             else Unsubscribe(nameof(OnItemPickup));
         }
 
-        object OnActiveItemChange(BasePlayer player, Item oldItem, ItemId newItemId) => NotWhileParked(player);
+        object CanBuild(Planner planner, Construction prefab, Construction.Target target) => NotWhileParked(planner?.GetOwnerPlayer());
+
+        // c4 or a rocket would go off after the card is closed
+        bool RemoveIfParked(BasePlayer player, BaseEntity thrown)
+        {
+            if (player == null || !IsParked(player.userID)) return false;
+            if (thrown != null && !thrown.IsDestroyed) thrown.Kill();
+            return true;
+        }
 
         object OnItemAction(Item item, string action, BasePlayer player) => NotWhileParked(player);
 
@@ -3344,13 +3354,13 @@ namespace Oxide.Plugins
         {
             bool wasActive = welcomeOpen.Remove(playerId);
             welcomeTests.Remove(playerId);
-            UpdateParkHooks();
             if (wasActive && !hardWarns.ContainsKey(playerId) && !gateOpen.Contains(playerId))
                 frozenAt.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
             if (player != null && player.IsConnected)
                 CuiHelper.DestroyUi(player, CuiWelcomeOverlay);
+            UpdateParkHooks();
         }
 
         [ConsoleCommand("sa.welcome.ack")]
@@ -3654,13 +3664,13 @@ namespace Oxide.Plugins
         void CleanupDiscordGate(ulong playerId)
         {
             bool wasActive = gateOpen.Remove(playerId);
-            UpdateParkHooks();
             if (wasActive && !hardWarns.ContainsKey(playerId) && !welcomeOpen.Contains(playerId))
                 frozenAt.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
             if (player != null && player.IsConnected)
                 CuiHelper.DestroyUi(player, CuiDiscordOverlay);
+            UpdateParkHooks();
         }
 
         void LoadDiscordLinked()

@@ -7,13 +7,13 @@ Short version: game events and player positions from **your** server go to **one
 | Destination | What | Why |
 |---|---|---|
 | `api.survivaladmins.aurexion.de` (netcup, Germany) | everything listed below | the service itself |
-| `survivaladmins.aurexion.de` | nothing is sent by the plugin | logo image on the in-game cards |
+| `survivaladmins.aurexion.de` (delivered through Cloudflare) | nothing is sent by the plugin | logo image on the in-game cards |
 
-**Images on in-game cards.** The welcome card and the Discord card show a logo (`survivaladmins.aurexion.de`), the Discord card also a QR code of your invite link (`api.survivaladmins.aurexion.de/qr/discord.png`). Rust game clients load such images themselves, so these two servers see the **IP address of the player** who has the card open, as with any image on the web. If you use neither the welcome screen nor required Discord linking, no client loads anything. Up to 26.12.18 the QR code came from `api.qrserver.com`; since 26.12.22 no third party is involved.
+**Images on in-game cards.** The welcome card and the Discord card show a logo (`survivaladmins.aurexion.de`), the Discord card also a QR code of your invite link (`api.survivaladmins.aurexion.de/qr/discord.png`). Rust game clients load such images themselves. The website is delivered through **Cloudflare**, the API runs directly on our server in Germany. Both see the **IP address of the player** who has the card open, as with any image on the web. If you use neither the welcome screen nor required Discord linking, no client loads anything. Up to 26.12.18 the QR code came from `api.qrserver.com`; that service is no longer used.
 
 **Version header.** Every request carries the plugin version, so the API can answer older plugins correctly and the dashboard can show that a newer one exists. The plugin doesn't check for updates, doesn't download anything and shows no update messages.
 
-No analytics, no tracking, no other third parties. The plugin does nothing until `server_code` and `shared_secret` are set.
+No analytics, no tracking, no third parties apart from Cloudflare for the logo. The plugin does nothing until `server_code` and `shared_secret` are set.
 
 ## How it is sent
 
@@ -24,7 +24,7 @@ No analytics, no tracking, no other third parties. The plugin does nothing until
 
 | Category | Events | Personal data in it |
 |---|---|---|
-| `connection` | connect, disconnect, kick, ban, unban | SteamID, name, **IP address on connect** (for VPN check and ban evasion), ban reason |
+| `connection` | connect, disconnect, kick, ban, unban | SteamID, name, **IP address on connect, ban and unban** (for VPN check and ban evasion), ban reason |
 | `chat` | chat messages (global/team), blocked messages | SteamID, name, message text |
 | `combat` | kills, wounds, damage summary | SteamIDs and names of both players, weapon, distance |
 | `loot` | boxes opened/destroyed, items taken/dropped/picked up, item links, inventory snapshot when an admin opens a player's inventory | SteamID, name, item, amount, position |
@@ -59,7 +59,7 @@ There is **no** generic console or code execution path through the plugin. (The 
 
 ## Welcome and Discord screen
 
-While one of these cards is open the player is frozen and can't attack, loot, pick up, mount or use items. He can't be hurt for the first 5 minutes; after that damage counts again, even if the card is still open. Rejoining does not start new 5 minutes within an hour. If required Discord linking is switched off in the dashboard, every open Discord card closes within seconds.
+While one of these cards is open the player is frozen and can't deal damage, build, loot, pick up, mount or use items. Explosives and rockets he uses meanwhile are removed. He can't be hurt for the first 5 minutes; after that damage counts again, even if the card is still open. Rejoining does not start new 5 minutes within an hour. If required Discord linking is switched off in the dashboard, every open Discord card closes within seconds.
 
 ## How long it is kept
 
