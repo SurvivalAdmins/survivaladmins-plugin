@@ -23,7 +23,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.23")]
+    [Info("SurvivalAdmins", "De4thpr0x4 (Aurexion)", "26.12.26")]
     [Description("Forwards Rust gameplay events to the SurvivalAdmins dashboard. Proprietary, see header.")]
     public class SurvivalAdmins : RustPlugin
     {
@@ -780,7 +780,10 @@ namespace Oxide.Plugins
         #endregion
 
         #region Chat
-        void LogChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel, bool blocked = false)
+        void LogChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel, bool blocked = false) =>
+            LogChat(player.UserIDString, player.displayName, message, channel, blocked);
+
+        void LogChat(string steamId, string name, string message, ConVar.Chat.ChatChannel channel, bool blocked)
         {
             if (!config.Categories.Chat) return;
             var data = new Dictionary<string, object>
@@ -790,19 +793,22 @@ namespace Oxide.Plugins
             };
             if (blocked) data["blocked_reason"] = "muted";
             EnqueueEvent(blocked ? "chat_message_blocked" : "chat_message", "chat",
-                player.UserIDString, player.displayName, null, data);
+                steamId, name, null, data);
+        }
+
+        // rust+ app while not on the server, otherwise the mute ends there
+        object OnPlayerOfflineChat(ulong playerId, string playerName, string message, ConVar.Chat.ChatChannel channel)
+        {
+            if (string.IsNullOrEmpty(message) || !IsChatMuted(playerId)) return null;
+            LogChat(playerId.ToString(), playerName, message, channel, true);
+            return true;
         }
 
         object OnPlayerChat(BasePlayer player, string message, ConVar.Chat.ChatChannel channel)
         {
             if (player == null || string.IsNullOrEmpty(message)) return null;
 
-            if (channel == ConVar.Chat.ChatChannel.Team)
-            {
-                LogChat(player, message, channel);
-                return null;
-            }
-
+            // all channels, team chat too
             if (IsChatMuted(player.userID))
             {
                 SendMuteNotice(player, "send_blocked");
@@ -3259,7 +3265,8 @@ namespace Oxide.Plugins
 
             timer.Once(10f, () =>
             {
-                if (player == null || !player.IsConnected || !hardWarns.ContainsKey(player.userID)) return;
+                string shownId;
+                if (player == null || !player.IsConnected || !hardWarns.TryGetValue(player.userID, out shownId) || shownId != commandId) return;
                 CuiHelper.DestroyUi(player, CuiWarnAck);
                 var btn = new CuiElementContainer();
                 Button(btn, CuiWarnCard, CuiWarnAck, $"sa.warn.ack {commandId}", "I HAVE READ AND UNDERSTOOD THIS WARNING", 11, "0.15 0.07", "0.85 0.2");
@@ -3271,7 +3278,7 @@ namespace Oxide.Plugins
 
         void CleanupPlayerWarning(ulong playerId)
         {
-            frozenAt.Remove(playerId);
+            if (!IsParked(playerId)) frozenAt.Remove(playerId); // gate/welcome still open
             hardWarns.Remove(playerId);
 
             var player = BasePlayer.FindByID(playerId);
@@ -5095,8 +5102,9 @@ namespace Oxide.Plugins
                 case "hard_warn":
                     if (!hasTarget) return Invalid(cmd);
                     if (online == null) return CmdResult.Waiting;
-                    string shown;
-                    if (hardWarns.TryGetValue(online.userID, out shown) && shown == cmd.Id) return CmdResult.Waiting;
+                    // one card at a time, the next one comes after the click.
+                    // Two open warnings used to replace each other on every poll, no way out for the player
+                    if (hardWarns.ContainsKey(online.userID)) return CmdResult.Waiting;
                     ShowHardWarnModal(online, reason ?? "Warning", cmd.Id);
                     return CmdResult.Waiting;
 
@@ -5280,9 +5288,9 @@ namespace Oxide.Plugins
 
             if (context == "connect")
             {
-                player.ChatMessage("<color=#a78bfa>[SurvivalAdmins]</color> You are currently <color=#f87171>muted in global chat</color>.");
+                player.ChatMessage("<color=#a78bfa>[SurvivalAdmins]</color> You are currently <color=#f87171>muted in chat</color> (global and team).");
                 player.ChatMessage($"<color=#a78bfa>Reason:</color> {reason}");
-                player.ChatMessage($"<color=#a78bfa>Duration:</color> muted {remaining}. You will not see messages from other players until you are unmuted.");
+                player.ChatMessage($"<color=#a78bfa>Duration:</color> muted {remaining}. You will not see global chat from other players until you are unmuted.");
             }
             else if (context == "send_blocked")
                 player.ChatMessage($"<color=#a78bfa>[SurvivalAdmins]</color> You are muted ({remaining}). Reason: <color=#fbbf24>{reason}</color>");
